@@ -49,6 +49,7 @@ add_library(hs_engine STATIC
     src/core/simd_search.cpp
     src/core/pinyin.cpp
     src/core/thread_pool.cpp
+    src/core/settings.cpp
     src/ntfs/volume_utils.cpp
     src/ntfs/mft_raw_reader.cpp
     src/ntfs/usn_enum_reader.cpp
@@ -87,6 +88,7 @@ add_executable(HyperSearch WIN32
     src/ui/shell_integration.cpp
     src/ui/preview_pane.cpp
     src/ui/batch_rename_dialog.cpp
+    src/ui/options_dialog.cpp
     src/ui/update_dialog.cpp
     src/ui/main_window.cpp
     src/ui/main.cpp

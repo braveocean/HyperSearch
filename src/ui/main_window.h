@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.h"
+#include "core/settings.h"
 #include "index/file_database.h"
 #include "ntfs/usn_monitor.h"
 #include "query/query_engine.h"
@@ -26,7 +27,7 @@ public:
     MainWindow();
     ~MainWindow();
 
-    bool create(HINSTANCE hinst, int show_cmd);
+    bool create(HINSTANCE hinst, int show_cmd, bool start_minimized = false);
     int  run_message_loop();
 
     static constexpr UINT kMsgActivateExisting = WM_APP + 101;
@@ -40,7 +41,8 @@ private:
     static constexpr UINT WM_UPDATE_AVAILABLE = WM_APP + 6;
     static constexpr UINT WM_TRAY_ICON        = WM_APP + 7;
 
-    static constexpr int kHotkeyIdToggle = 1;
+    static constexpr int      kHotkeyIdToggle      = 1;
+    static constexpr UINT_PTR kTimerSelectionSync  = 101;
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -49,9 +51,13 @@ private:
     void create_menus();
     void create_controls();
     void apply_theme(bool dark);
+    void sync_toolbar_heights(int bar_h);
     void layout();
     void setup_tray_icon();
     void remove_tray_icon();
+    void schedule_selection_sync();
+    void toggle_auto_start();
+    void open_options_dialog();
 
     // Background indexing & querying
     void start_indexing(bool force_rebuild);
@@ -99,6 +105,7 @@ private:
     HMENU        menu_bar_ = nullptr;
 
     ThemePalette theme_{};
+    AppSettings  settings_{};
     IconCache    icon_cache_;
     PreviewPane  preview_pane_;
     NOTIFYICONDATAW nid_{};

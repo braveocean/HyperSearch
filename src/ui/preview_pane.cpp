@@ -71,7 +71,7 @@ void PreviewPane::destroy() {
 
 void PreviewPane::set_theme(const ThemePalette* theme) {
     theme_ = theme;
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, TRUE);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void PreviewPane::set_bounds(int x, int y, int w, int h) {
@@ -189,7 +189,11 @@ void PreviewPane::load_text_snippet(const std::wstring& path) {
     CloseHandle(h);
 }
 
-void PreviewPane::update_selection(const FileDatabase& db, const std::vector<EntryRef>& selected) {
+void PreviewPane::update_selection(const FileDatabase& db, const std::vector<EntryRef>& selected, bool force) {
+    // Skip redundant reloads & repaints when selection didn't actually change
+    if (!force && selected == last_selected_) return;
+    last_selected_ = selected;
+
     clear_bitmap();
     title_.clear();
     full_path_.clear();
@@ -198,7 +202,7 @@ void PreviewPane::update_selection(const FileDatabase& db, const std::vector<Ent
     multi_select_ = false;
 
     if (selected.empty()) {
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, TRUE);
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
@@ -217,13 +221,13 @@ void PreviewPane::update_selection(const FileDatabase& db, const std::vector<Ent
                       L"\n文件夹数: " + std::to_wstring(dirs) +
                       L"\n合计大小: " + utf8_to_utf16(format_size_bytes(total_sz)) +
                       L"\n\n提示: 按 F2 可执行多文件正则批量重命名";
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, TRUE);
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
     const EntryRef ref = selected[0];
     if (!db.is_alive(ref)) {
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, TRUE);
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
@@ -271,7 +275,7 @@ void PreviewPane::update_selection(const FileDatabase& db, const std::vector<Ent
         }
     }
 
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, TRUE);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void PreviewPane::on_paint(HDC hdc, const RECT& rc) {
@@ -371,7 +375,7 @@ void PreviewPane::on_paint(HDC hdc, const RECT& rc) {
         SelectObject(hdc, theme_->font_mono);
         SetTextColor(hdc, theme_->fg);
         RECT tr = { code_box.left + 8, code_box.top + 6, code_box.right - 8, code_box.bottom - 6 };
-        DrawTextW(hdc, text_snippet_.c_str(), -1, &tr, DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS);
+        DrawTextW(hdc, text_snippet_.c_str(), -1, &tr, DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK);
     }
 }
 
@@ -387,7 +391,19 @@ LRESULT CALLBACK PreviewPane::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        self->on_paint(hdc, rc);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        if (w > 0 && h > 0) {
+            // Double-buffered offscreen paint -> 100% flicker-free!
+            HDC mem_dc = CreateCompatibleDC(hdc);
+            HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+            HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+            self->on_paint(mem_dc, rc);
+            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }

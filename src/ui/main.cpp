@@ -10,7 +10,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     // Clean up `.exe.old` left over from a previous self-update
     hs::SelfUpdater::cleanup_previous_binary();
 
-    // Support `--check-update` headless diagnostic flag if desired
+    // Check startup flags
+    const bool start_minimized = (lpCmdLine && wcsstr(lpCmdLine, L"--startup") != nullptr);
     if (lpCmdLine && wcsstr(lpCmdLine, L"--updated-cleanup")) {
         hs::SelfUpdater::cleanup_previous_binary();
     }
@@ -36,7 +37,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     int exit_code = 0;
     {
         hs::MainWindow win;
-        if (win.create(hInstance, nCmdShow)) {
+        if (win.create(hInstance, nCmdShow, start_minimized)) {
             exit_code = win.run_message_loop();
         }
     }

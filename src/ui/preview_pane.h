@@ -23,7 +23,7 @@ public:
     [[nodiscard]] bool is_visible() const noexcept { return visible_; }
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
 
-    void update_selection(const FileDatabase& db, const std::vector<EntryRef>& selected);
+    void update_selection(const FileDatabase& db, const std::vector<EntryRef>& selected, bool force = false);
 
 private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -46,6 +46,7 @@ private:
     int          img_orig_w_ = 0;
     int          img_orig_h_ = 0;
     bool         multi_select_ = false;
+    std::vector<EntryRef> last_selected_;
 };
 
 } // namespace hs

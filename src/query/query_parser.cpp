@@ -490,6 +490,24 @@ void add_token_terms(std::string tok, const SearchOptions& opts,
     }
 
     if (tok.find('*') != std::string::npos || tok.find('?') != std::string::npos) {
+        // Fast-path optimization: pure extension wildcard like "*.md" or "*.cpp" (when !match_path)
+        // maps directly to O(1) interned ext_id lookup instead of per-entry wildcard matching!
+        if (!local_path && !local_case && tok.size() >= 3 && tok[0] == '*' && tok[1] == '.') {
+            std::string_view ext_cand = std::string_view(tok).substr(2);
+            bool simple_ext = !ext_cand.empty() && ext_cand.size() <= 16;
+            for (char ch : ext_cand) {
+                if (ch == '*' || ch == '?' || ch == '.' || ch == '\\' || ch == '/') {
+                    simple_ext = false;
+                    break;
+                }
+            }
+            if (simple_ext) {
+                t.kind = TermKind::ExtList;
+                t.ext_list.push_back(to_lower_ascii(ext_cand));
+                clause.terms.push_back(std::move(t));
+                return;
+            }
+        }
         t.kind = TermKind::Wildcard;
         clause.terms.push_back(std::move(t));
         return;

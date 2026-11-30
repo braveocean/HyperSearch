@@ -7,6 +7,7 @@
 #include "ntfs/dir_scanner.h"
 #include "ui/shell_integration.h"
 #include "ui/batch_rename_dialog.h"
+#include "ui/options_dialog.h"
 #include "ui/update_dialog.h"
 
 #include <uxtheme.h>
@@ -62,15 +63,19 @@ constexpr int kCmdBmDoc          = 2404;
 constexpr int kCmdBmPic          = 2405;
 constexpr int kCmdBmClear        = 2406;
 
+constexpr int kCmdToolsAutoStart = 2500;
 constexpr int kCmdToolsRebuild   = 2501;
 constexpr int kCmdToolsOpenDbDir = 2502;
+constexpr int kCmdToolsOptions   = 2503;
 
 constexpr int kCmdHelpUpdate     = 2601;
 constexpr int kCmdHelpAbout      = 2602;
 
 constexpr int kCmdTrayShow       = 2701;
-constexpr int kCmdTrayUpdate     = 2702;
-constexpr int kCmdTrayExit       = 2703;
+constexpr int kCmdTrayAutoStart  = 2702;
+constexpr int kCmdTrayOptions    = 2703;
+constexpr int kCmdTrayUpdate     = 2704;
+constexpr int kCmdTrayExit       = 2705;
 
 // Convert UTF-8 byte span into UTF-16 character span for GDI DrawText highlighting
 std::pair<int, int> utf8_span_to_utf16_span(std::string_view utf8, MatchSpan sp) {
@@ -101,8 +106,10 @@ MainWindow::~MainWindow() {
     free_theme_palette(theme_);
 }
 
-bool MainWindow::create(HINSTANCE hinst, int show_cmd) {
+bool MainWindow::create(HINSTANCE hinst, int show_cmd, bool start_minimized) {
     hinst_ = hinst;
+    settings_ = load_app_settings();
+    search_opts_.use_pinyin = settings_.default_pinyin;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -144,12 +151,18 @@ bool MainWindow::create(HINSTANCE hinst, int show_cmd) {
 
     query_thread_ = std::thread(&MainWindow::query_worker_loop, this);
 
-    ShowWindow(hwnd_, show_cmd);
-    UpdateWindow(hwnd_);
-    SetFocus(edit_search_);
+    if (start_minimized && tray_added_) {
+        ShowWindow(hwnd_, SW_HIDE);
+    } else {
+        ShowWindow(hwnd_, show_cmd);
+        UpdateWindow(hwnd_);
+        SetFocus(edit_search_);
+    }
 
     start_indexing(false);
-    start_silent_update_check();
+    if (settings_.check_updates) {
+        start_silent_update_check();
+    }
     return true;
 }
 
@@ -178,7 +191,8 @@ void MainWindow::create_menus() {
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mEdit), L"编辑(&E)");
 
     HMENU mView = CreatePopupMenu();
-    AppendMenuW(mView, MF_STRING | MF_CHECKED, kCmdViewPreview, L"右侧快速预览窗格\tAlt+P");
+    AppendMenuW(mView, MF_STRING | (settings_.show_preview_pane ? MF_CHECKED : MF_UNCHECKED),
+                kCmdViewPreview, L"右侧快速预览窗格\tAlt+P");
     AppendMenuW(mView, MF_STRING, kCmdViewTheme,   L"切换深色 / 浅色主题");
     AppendMenuW(mView, MF_STRING, kCmdViewDensity, L"切换行高密度 (高密度 / 舒适)");
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mView), L"视图(&V)");
@@ -188,7 +202,8 @@ void MainWindow::create_menus() {
     AppendMenuW(mSearch, MF_STRING, kCmdSearchWord,   L"全字匹配 (ab)\tCtrl+B");
     AppendMenuW(mSearch, MF_STRING, kCmdSearchPath,   L"匹配完整路径 (\\)\tCtrl+U");
     AppendMenuW(mSearch, MF_STRING, kCmdSearchRegex,  L"正则表达式 (.*)\tCtrl+R");
-    AppendMenuW(mSearch, MF_STRING | MF_CHECKED, kCmdSearchPinyin, L"中文拼音首字母匹配 (拼)");
+    AppendMenuW(mSearch, MF_STRING | (settings_.default_pinyin ? MF_CHECKED : MF_UNCHECKED),
+                kCmdSearchPinyin, L"中文拼音首字母匹配 (拼)");
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mSearch), L"搜索(&S)");
 
     HMENU mBm = CreatePopupMenu();
@@ -202,6 +217,10 @@ void MainWindow::create_menus() {
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mBm), L"书签(&B)");
 
     HMENU mTools = CreatePopupMenu();
+    AppendMenuW(mTools, MF_STRING | (settings_.auto_start ? MF_CHECKED : MF_UNCHECKED),
+                kCmdToolsAutoStart, L"随系统自动启动 (开机后台托盘)");
+    AppendMenuW(mTools, MF_STRING, kCmdToolsOptions,   L"选项(&O)...\tCtrl+,");
+    AppendMenuW(mTools, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mTools, MF_STRING, kCmdToolsRebuild,   L"强制重建全盘索引\tF5");
     AppendMenuW(mTools, MF_STRING, kCmdToolsOpenDbDir, L"打开本地索引快照目录");
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mTools), L"工具(&T)");
@@ -235,7 +254,7 @@ void MainWindow::create_controls() {
     btn_word_   = make_toggle(kIdBtnWord,   L"ab", false);
     btn_path_   = make_toggle(kIdBtnPath,   L"\\", false);
     btn_regex_  = make_toggle(kIdBtnRegex,  L".*", false);
-    btn_pinyin_ = make_toggle(kIdBtnPinyin, L"拼", true);
+    btn_pinyin_ = make_toggle(kIdBtnPinyin, L"拼", settings_.default_pinyin);
 
     combo_filter_ = CreateWindowExW(
         0, L"COMBOBOX", L"",
@@ -250,7 +269,7 @@ void MainWindow::create_controls() {
     }
     SendMessageW(combo_filter_, CB_SETCURSEL, 0, 0);
 
-    btn_preview_ = make_toggle(kIdBtnPreview, L"预览", true);
+    btn_preview_ = make_toggle(kIdBtnPreview, L"预览", settings_.show_preview_pane);
 
     listview_ = CreateWindowExW(
         0, WC_LISTVIEWW, L"",
@@ -279,6 +298,7 @@ void MainWindow::create_controls() {
     }
 
     preview_pane_.create(hwnd_, hinst_, &theme_);
+    preview_pane_.show(settings_.show_preview_pane);
 
     statusbar_ = CreateWindowExW(
         0, STATUSCLASSNAMEW, L"",
@@ -287,6 +307,26 @@ void MainWindow::create_controls() {
 
     update_sort_arrows();
     layout();
+}
+
+void MainWindow::sync_toolbar_heights(int bar_h) {
+    if (!combo_filter_) return;
+    // Windows CBS_DROPDOWNLIST ignores MoveWindow height for its closed box;
+    // set CB_SETITEMHEIGHT(-1, ...) and refine against actual measured GetWindowRect height
+    // so the ComboBox matches search edit & toggle buttons to the exact pixel at every DPI!
+    const int edge_est = GetSystemMetrics(SM_CYEDGE) * 2 + 2;
+    int item_h = std::max(14, bar_h - edge_est);
+    SendMessageW(combo_filter_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), item_h);
+
+    RECT crc{};
+    GetWindowRect(combo_filter_, &crc);
+    const int actual_h = crc.bottom - crc.top;
+    if (actual_h > 0 && actual_h != bar_h) {
+        item_h = std::max(12, item_h + (bar_h - actual_h));
+        SendMessageW(combo_filter_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), item_h);
+    }
+    // Comfortable dropdown item row height
+    SendMessageW(combo_filter_, CB_SETITEMHEIGHT, 0, scale_dpi(22, theme_.dpi));
 }
 
 void MainWindow::apply_theme(bool dark) {
@@ -310,6 +350,9 @@ void MainWindow::apply_theme(bool dark) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(theme_.font_ui), TRUE);
     }
 
+    sync_toolbar_heights(scale_dpi(30, theme_.dpi));
+    layout();
+
     preview_pane_.set_theme(&theme_);
     InvalidateRect(hwnd_, nullptr, TRUE);
     InvalidateRect(listview_, nullptr, TRUE);
@@ -331,26 +374,30 @@ void MainWindow::layout() {
     GetWindowRect(statusbar_, &sb_rc);
     const int sb_h = sb_rc.bottom - sb_rc.top;
 
-    // Status bar parts
+    // Status bar parts (generous width for USN Raw MFT + event counter!)
+    const int w_part3 = scale_dpi(135, theme_.dpi);
+    const int w_part2 = scale_dpi(220, theme_.dpi);
+    const int w_part1 = scale_dpi(165, theme_.dpi);
     int parts[4] = {
-        std::max(260, W - scale_dpi(480, theme_.dpi)),
-        std::max(380, W - scale_dpi(310, theme_.dpi)),
-        std::max(500, W - scale_dpi(145, theme_.dpi)),
+        std::max(scale_dpi(200, theme_.dpi), W - (w_part1 + w_part2 + w_part3)),
+        std::max(scale_dpi(340, theme_.dpi), W - (w_part2 + w_part3)),
+        std::max(scale_dpi(500, theme_.dpi), W - w_part3),
         -1
     };
     SendMessageW(statusbar_, SB_SETPARTS, 4, reinterpret_cast<LPARAM>(parts));
 
-    // Top search bar controls right-to-left
+    // Top search bar controls right-to-left (all strictly aligned at y = pad, height = bar_h)
     const int btn_w = scale_dpi(32, theme_.dpi);
     const int gap   = scale_dpi(4, theme_.dpi);
     const int prev_w = scale_dpi(54, theme_.dpi);
-    const int flt_w  = scale_dpi(126, theme_.dpi);
+    const int flt_w  = scale_dpi(132, theme_.dpi);
 
     int rx = W - pad;
     rx -= prev_w;
     MoveWindow(btn_preview_, rx, pad, prev_w, bar_h, TRUE);
     rx -= gap + flt_w;
-    MoveWindow(combo_filter_, rx, pad + 1, flt_w, scale_dpi(220, theme_.dpi), TRUE);
+    MoveWindow(combo_filter_, rx, pad, flt_w, scale_dpi(240, theme_.dpi), TRUE);
+    sync_toolbar_heights(bar_h);
 
     HWND toggles[] = { btn_pinyin_, btn_regex_, btn_path_, btn_word_, btn_case_ };
     for (HWND b : toggles) {
@@ -359,7 +406,7 @@ void MainWindow::layout() {
     }
 
     const int edit_w = std::max(120, rx - gap - pad);
-    MoveWindow(edit_search_, pad, pad + 1, edit_w, bar_h - 2, TRUE);
+    MoveWindow(edit_search_, pad, pad, edit_w, bar_h, TRUE);
 
     // Body: ListView + optional PreviewPane
     const int body_y = top_h;
@@ -968,6 +1015,47 @@ void MainWindow::save_database_now() {
     }
 }
 
+void MainWindow::schedule_selection_sync() {
+    // Coalesce Win32 ListView's 3-4 rapid deselect->select LVN_ITEMCHANGED transitions into 1 clean update
+    SetTimer(hwnd_, kTimerSelectionSync, 15, nullptr);
+}
+
+void MainWindow::toggle_auto_start() {
+    const bool next = !settings_.auto_start;
+    if (set_auto_start_enabled(next)) {
+        settings_.auto_start = next;
+        save_app_settings(settings_);
+        CheckMenuItem(menu_bar_, kCmdToolsAutoStart,
+                      MF_BYCOMMAND | (settings_.auto_start ? MF_CHECKED : MF_UNCHECKED));
+    } else {
+        MessageBoxW(hwnd_, L"设置开机自启动失败（注册表写入被拒绝）。",
+                    L"HyperSearch", MB_ICONWARNING);
+    }
+}
+
+void MainWindow::open_options_dialog() {
+    if (show_options_dialog(hwnd_, hinst_, theme_, settings_)) {
+        CheckMenuItem(menu_bar_, kCmdToolsAutoStart,
+                      MF_BYCOMMAND | (settings_.auto_start ? MF_CHECKED : MF_UNCHECKED));
+        if (preview_pane_.is_visible() != settings_.show_preview_pane) {
+            preview_pane_.show(settings_.show_preview_pane);
+            SendMessageW(btn_preview_, BM_SETCHECK,
+                         settings_.show_preview_pane ? BST_CHECKED : BST_UNCHECKED, 0);
+            CheckMenuItem(menu_bar_, kCmdViewPreview,
+                          MF_BYCOMMAND | (settings_.show_preview_pane ? MF_CHECKED : MF_UNCHECKED));
+            layout();
+            if (settings_.show_preview_pane) {
+                preview_pane_.update_selection(db_, get_selected_entries());
+            }
+        }
+        if (search_opts_.use_pinyin != settings_.default_pinyin) {
+            search_opts_.use_pinyin = settings_.default_pinyin;
+            update_toggle_styles();
+            schedule_query();
+        }
+    }
+}
+
 void MainWindow::toggle_visibility() {
     if (IsWindowVisible(hwnd_) && GetForegroundWindow() == hwnd_) {
         ShowWindow(hwnd_, SW_HIDE);
@@ -1039,6 +1127,8 @@ void MainWindow::on_command(int id, int code) {
         case kIdBtnPreview:
         case kCmdViewPreview: {
             const bool next = !preview_pane_.is_visible();
+            settings_.show_preview_pane = next;
+            save_app_settings(settings_);
             preview_pane_.show(next);
             SendMessageW(btn_preview_, BM_SETCHECK, next ? BST_CHECKED : BST_UNCHECKED, 0);
             CheckMenuItem(menu_bar_, kCmdViewPreview, MF_BYCOMMAND | (next ? MF_CHECKED : MF_UNCHECKED));
@@ -1091,6 +1181,14 @@ void MainWindow::on_command(int id, int code) {
         case kCmdBmPic:   set_query_text(L"pic: "); break;
         case kCmdBmClear: set_query_text(L""); break;
 
+        case kCmdToolsAutoStart:
+        case kCmdTrayAutoStart:
+            toggle_auto_start();
+            break;
+        case kCmdToolsOptions:
+        case kCmdTrayOptions:
+            open_options_dialog();
+            break;
         case kCmdToolsRebuild:
             start_indexing(true);
             break;
@@ -1227,12 +1325,15 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     case LVN_BEGINDRAG:
                         self->on_listview_begin_drag();
                         return 0;
-                    case LVN_ITEMCHANGED:
-                    case LVN_ODSTATECHANGED:
-                        self->update_status_bar();
-                        if (self->preview_pane_.is_visible()) {
-                            self->preview_pane_.update_selection(self->db_, self->get_selected_entries());
+                    case LVN_ITEMCHANGED: {
+                        auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lp);
+                        if (((nmlv->uOldState ^ nmlv->uNewState) & LVIS_SELECTED) != 0) {
+                            self->schedule_selection_sync();
                         }
+                        return 0;
+                    }
+                    case LVN_ODSTATECHANGED:
+                        self->schedule_selection_sync();
                         return 0;
                     case LVN_KEYDOWN: {
                         auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lp);
@@ -1298,12 +1399,25 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             self->update_status_bar();
             return 0;
 
+        case WM_TIMER:
+            if (wp == kTimerSelectionSync) {
+                KillTimer(hwnd, kTimerSelectionSync);
+                self->update_status_bar();
+                if (self->preview_pane_.is_visible()) {
+                    self->preview_pane_.update_selection(self->db_, self->get_selected_entries());
+                }
+            }
+            return 0;
+
         case WM_TRAY_ICON:
             if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
                 self->toggle_visibility();
             } else if (lp == WM_RBUTTONUP) {
                 HMENU pm = CreatePopupMenu();
                 AppendMenuW(pm, MF_STRING, kCmdTrayShow,   L"显示 HyperSearch (Alt+Space)");
+                AppendMenuW(pm, MF_STRING | (self->settings_.auto_start ? MF_CHECKED : MF_UNCHECKED),
+                            kCmdTrayAutoStart, L"随系统自动启动");
+                AppendMenuW(pm, MF_STRING, kCmdTrayOptions, L"选项...");
                 AppendMenuW(pm, MF_STRING, kCmdTrayUpdate, L"检查更新...");
                 AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(pm, MF_STRING, kCmdTrayExit,   L"退出 HyperSearch");
@@ -1316,7 +1430,7 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_CLOSE:
-            if (!self->really_closing_ && self->tray_added_) {
+            if (!self->really_closing_ && self->settings_.minimize_to_tray && self->tray_added_) {
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             }
@@ -1353,6 +1467,7 @@ int MainWindow::run_message_loop() {
             if (ctrl && msg.wParam == 'R') { on_command(kCmdSearchRegex, 0); continue; }
             if (ctrl && msg.wParam == 'S') { on_command(kCmdFileExportCsv, 0); continue; }
             if (ctrl && msg.wParam == 'Q') { on_command(kCmdFileExit, 0); continue; }
+            if (ctrl && msg.wParam == VK_OEM_COMMA) { on_command(kCmdToolsOptions, 0); continue; }
             if (msg.wParam == VK_F5)       { on_command(kCmdToolsRebuild, 0); continue; }
             if (msg.wParam == VK_F2 && GetFocus() != edit_search_) { on_command(kCmdEditRename, 0); continue; }
             if (alt && msg.wParam == VK_RETURN && GetFocus() == listview_) {

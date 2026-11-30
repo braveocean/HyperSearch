@@ -234,10 +234,16 @@ void test_database_query_and_persistence() {
     HS_EXPECT(r_n2.used_narrowing, "Narrowing cache engaged on vul -> vulk");
     HS_EXPECT(r_n2.entries.size() <= r_n1.entries.size(), "Narrowing monotonic");
 
-    // 6. Folder-only & Path filter
+    // 6. Folder-only & Path filter & *.ext fast-path
     auto r_dir = qe.execute("folder:render", opts, sort);
     HS_EXPECT(!r_dir.entries.empty(), "folder:render finds dirs");
     for (auto ref : r_dir.entries) HS_EXPECT(ref.is_dir(), "folder: returns dirs only");
+
+    auto r_md = qe.execute("*.md", opts, sort);
+    HS_EXPECT(!r_md.entries.empty(), "*.md fast-path matches .md files");
+    for (auto ref : r_md.entries) {
+        HS_EXPECT(!ref.is_dir() && db.get_ext_name(ref) == "md", "*.md returns only .md files");
+    }
 
     // 7. Binary persistence roundtrip (.db Front-Coding)
     wchar_t tmp[MAX_PATH] = {};
