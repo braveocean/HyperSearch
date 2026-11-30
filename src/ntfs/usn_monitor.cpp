@@ -316,9 +316,26 @@ void FsMonitor::dir_watch_worker(VolumeInfo vol) {
             ptr += info->NextEntryOffset;
         }
 
+        // Deduplicate burst Modify events for the same path to eliminate redundant stat/lock work
+        if (batch.size() > 1) {
+            std::vector<FsChangeEvent> dedup;
+            dedup.reserve(batch.size());
+            for (size_t i = 0; i < batch.size(); ++i) {
+                if (batch[i].kind == FsChangeKind::Modify) {
+                    bool dup = false;
+                    for (size_t j = i + 1; j < batch.size(); ++j) {
+                        if (batch[j].name == batch[i].name) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                }
+                dedup.push_back(std::move(batch[i]));
+            }
+            batch.swap(dedup);
+        }
+
         if (!batch.empty() && callback_) {
             callback_(batch, vol.volume_id, 0);
-            Sleep(50);
+            Sleep(120);
         }
     }
 

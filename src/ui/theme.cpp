@@ -23,6 +23,9 @@ void free_theme_palette(ThemePalette& pal) noexcept {
     if (pal.br_bg)        { DeleteObject(pal.br_bg); pal.br_bg = nullptr; }
     if (pal.br_surface)   { DeleteObject(pal.br_surface); pal.br_surface = nullptr; }
     if (pal.br_chrome)    { DeleteObject(pal.br_chrome); pal.br_chrome = nullptr; }
+    if (pal.br_sel_bg)    { DeleteObject(pal.br_sel_bg); pal.br_sel_bg = nullptr; }
+    if (pal.br_row_alt)   { DeleteObject(pal.br_row_alt); pal.br_row_alt = nullptr; }
+    if (pal.br_mark_bg)   { DeleteObject(pal.br_mark_bg); pal.br_mark_bg = nullptr; }
     if (pal.font_ui)      { DeleteObject(pal.font_ui); pal.font_ui = nullptr; }
     if (pal.font_ui_bold) { DeleteObject(pal.font_ui_bold); pal.font_ui_bold = nullptr; }
     if (pal.font_mono)    { DeleteObject(pal.font_mono); pal.font_mono = nullptr; }
@@ -66,6 +69,9 @@ void init_theme_palette(ThemePalette& pal, bool dark, int dpi) noexcept {
     pal.br_bg      = CreateSolidBrush(pal.bg);
     pal.br_surface = CreateSolidBrush(pal.surface);
     pal.br_chrome  = CreateSolidBrush(pal.chrome);
+    pal.br_sel_bg  = CreateSolidBrush(pal.sel_bg);
+    pal.br_row_alt = CreateSolidBrush(pal.row_alt);
+    pal.br_mark_bg = CreateSolidBrush(pal.mark_bg);
 
     const int ui_h   = -scale_dpi(13, pal.dpi);
     const int mono_h = -scale_dpi(12, pal.dpi);

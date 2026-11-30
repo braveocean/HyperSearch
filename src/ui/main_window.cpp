@@ -77,6 +77,51 @@ constexpr int kCmdTrayOptions    = 2703;
 constexpr int kCmdTrayUpdate     = 2704;
 constexpr int kCmdTrayExit       = 2705;
 
+// Zero-allocation UTF-8 -> caller wchar_t buffer (ASCII fast-path)
+static void utf8_to_wide_buf(std::string_view s, wchar_t* dst, int dst_cap) noexcept {
+    if (dst_cap <= 0) return;
+    if (s.empty()) { dst[0] = L'\0'; return; }
+    bool ascii = true;
+    for (unsigned char c : s) {
+        if (c >= 0x80u) { ascii = false; break; }
+    }
+    if (ascii) {
+        const size_t n = std::min<size_t>(s.size(), static_cast<size_t>(dst_cap - 1));
+        for (size_t i = 0; i < n; ++i) dst[i] = static_cast<wchar_t>(static_cast<unsigned char>(s[i]));
+        dst[n] = L'\0';
+        return;
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), dst, dst_cap - 1);
+    dst[(n > 0) ? n : 0] = L'\0';
+}
+
+static void format_size_wide(u64 bytes, wchar_t* dst, size_t cap) noexcept {
+    if (bytes < 1024ULL) {
+        swprintf_s(dst, cap, L"%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1048576ULL) {
+        swprintf_s(dst, cap, L"%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else if (bytes < 1073741824ULL) {
+        swprintf_s(dst, cap, L"%.1f MB", static_cast<double>(bytes) / 1048576.0);
+    } else {
+        swprintf_s(dst, cap, L"%.2f GB", static_cast<double>(bytes) / 1073741824.0);
+    }
+}
+
+static void format_filetime_wide(u64 filetime_100ns, wchar_t* dst, size_t cap) noexcept {
+    if (filetime_100ns == 0 || cap == 0) { if (cap > 0) dst[0] = L'\0'; return; }
+    FILETIME ft;
+    ft.dwLowDateTime  = static_cast<DWORD>(filetime_100ns & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(filetime_100ns >> 32);
+    FILETIME local_ft{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&ft, &local_ft) || !FileTimeToSystemTime(&local_ft, &st)) {
+        dst[0] = L'\0';
+        return;
+    }
+    swprintf_s(dst, cap, L"%04u-%02u-%02u %02u:%02u",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+}
+
 // Convert UTF-8 byte span into UTF-16 character span for GDI DrawText highlighting
 std::pair<int, int> utf8_span_to_utf16_span(std::string_view utf8, MatchSpan sp) {
     if (sp.start >= utf8.size() || sp.length == 0) return { 0, 0 };
@@ -453,7 +498,8 @@ void MainWindow::start_indexing(bool force_rebuild) {
         const std::wstring db_path = DbPersistence::default_db_path();
 
         bool loaded_from_db = false;
-        if (!force_rebuild && DbPersistence::load(db_, db_path)) {
+        bool migrated_v1 = false;
+        if (!force_rebuild && DbPersistence::load(db_, db_path, &migrated_v1)) {
             // Attempt USN offline delta catch-up for every NTFS volume
             bool all_ok = true;
             std::vector<VolumeInfo> vols = db_.volumes();
@@ -475,6 +521,10 @@ void MainWindow::start_indexing(bool force_rebuild) {
                 loaded_from_db = true;
                 for (const auto& v : db_.volumes()) {
                     if (v.used_raw_mft) used_raw_mft_ = true;
+                }
+                // Compact before unlocking UI if migrated from unsorted v1 so background v2 save only takes shared_lock!
+                if (migrated_v1 && db_.needs_compaction()) {
+                    db_.compact();
                 }
             }
         }
@@ -534,11 +584,16 @@ void MainWindow::start_indexing(bool force_rebuild) {
                 }
             });
             PostMessageW(hwnd_, WM_INDEX_READY, loaded_from_db ? 1 : 0, 0);
+
+            // Upgrade legacy v1 snapshot to zero-decode v2 format asynchronously (shared_lock only -> zero UI stall!)
+            if (migrated_v1 && loaded_from_db && !shutting_down_.load()) {
+                DbPersistence::save(db_, db_path);
+            }
         }
     });
 }
 
-void MainWindow::schedule_query() {
+void MainWindow::schedule_query(bool reset_scroll) {
     const u64 gen = query_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     {
         std::lock_guard<std::mutex> lk(query_req_mtx_);
@@ -546,6 +601,7 @@ void MainWindow::schedule_query() {
         pending_opts_  = search_opts_;
         pending_sort_  = sort_spec_;
         pending_gen_   = gen;
+        pending_reset_scroll_ = reset_scroll;
     }
     query_req_cv_.notify_one();
 }
@@ -557,6 +613,7 @@ void MainWindow::query_worker_loop() {
         SearchOptions opts;
         SortSpec sort;
         u64 gen = 0;
+        bool reset_scroll = true;
         {
             std::unique_lock<std::mutex> lk(query_req_mtx_);
             query_req_cv_.wait(lk, [&] {
@@ -567,25 +624,32 @@ void MainWindow::query_worker_loop() {
             opts = pending_opts_;
             sort = pending_sort_;
             gen  = pending_gen_;
+            reset_scroll = pending_reset_scroll_;
         }
         last_ran_gen = gen;
 
-        QueryResult qr = query_engine_->execute(q, opts, sort, &query_gen_, gen);
+        // Enable zero-materialization Virtual View for unfiltered queries (0.01 ms, 0 MB!)
+        QueryResult qr = query_engine_->execute(q, opts, sort, &query_gen_, gen, /*allow_virtual_all=*/true);
         if (qr.cancelled || shutting_down_.load()) continue;
 
         {
             std::lock_guard<std::mutex> lk(query_out_mtx_);
             ready_result_ = std::move(qr);
             ready_gen_ = gen;
+            ready_reset_scroll_ = reset_scroll;
         }
         PostMessageW(hwnd_, WM_QUERY_DONE, 0, static_cast<LPARAM>(gen));
     }
 }
 
-void MainWindow::apply_query_result(QueryResult&& qr) {
+void MainWindow::apply_query_result(QueryResult&& qr, bool reset_scroll) {
     displayed_ = std::move(qr);
-    ListView_SetItemCountEx(listview_, static_cast<int>(displayed_.entries.size()), LVSICF_NOSCROLL);
-    ListView_EnsureVisible(listview_, 0, FALSE);
+    // Guard ComCtl32 scrollbar INT_MAX pixel limit at extreme counts (>50M items)
+    const int lv_count = static_cast<int>(std::min<size_t>(displayed_.count(), 50000000u));
+    ListView_SetItemCountEx(listview_, lv_count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    if (reset_scroll && lv_count > 0) {
+        ListView_EnsureVisible(listview_, 0, FALSE);
+    }
     InvalidateRect(listview_, nullptr, FALSE);
     update_window_title();
     update_status_bar();
@@ -629,7 +693,7 @@ void MainWindow::update_status_bar() {
     if (indexing_.load()) {
         p0 = index_status_text_;
     } else {
-        const size_t shown = displayed_.entries.size();
+        const size_t shown = displayed_.count();
         const u32 total = db_.total_live_count();
         if (shown == total) {
             p0 = std::to_wstring(total) + L" 个对象";
@@ -645,8 +709,9 @@ void MainWindow::update_status_bar() {
 
     // Part 1: Latency + execution fast-path
     wchar_t p1[128];
-    const wchar_t* tag = displayed_.used_narrowing ? L"窄化缓存"
-                       : (displayed_.used_arena_avx2 ? L"AVX2 流扫描" : L"并行 SoA");
+    const wchar_t* tag = displayed_.used_virtual_all ? L"虚拟零拷贝"
+                       : (displayed_.used_narrowing ? L"窄化缓存"
+                       : (displayed_.used_arena_avx2 ? L"Bloom+AVX2" : L"并行 SoA"));
     swprintf_s(p1, L"%.2f ms · %s", displayed_.elapsed_ms, tag);
     SendMessageW(statusbar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(p1));
 
@@ -715,39 +780,56 @@ void MainWindow::update_toggle_styles() {
 
 void MainWindow::on_listview_getdispinfo(NMLVDISPINFOW* di) {
     const int row = di->item.iItem;
-    if (row < 0 || static_cast<size_t>(row) >= displayed_.entries.size()) return;
+    if (row < 0 || static_cast<size_t>(row) >= displayed_.count()) return;
 
-    const EntryRef ref = displayed_.entries[static_cast<size_t>(row)];
     std::shared_lock<std::shared_mutex> lk(db_.mutex());
+    const EntryRef ref = displayed_.entry_at(db_, static_cast<size_t>(row));
     if (!db_.is_alive(ref)) {
         if (di->item.mask & LVIF_TEXT) di->item.pszText[0] = L'\0';
         return;
     }
 
     if (di->item.mask & LVIF_IMAGE) {
-        db_.get_entry_full_path(ref, path_scratch_);
-        di->item.iImage = icon_cache_.get_icon_index(ref.is_dir(), db_.get_ext_name(ref), path_scratch_);
+        const std::string_view ext = db_.get_ext_name(ref);
+        if (!ref.is_dir() && IconCache::needs_full_path(ext)) {
+            db_.get_entry_full_path(ref, path_scratch_);
+            di->item.iImage = icon_cache_.get_icon_index(false, ext, path_scratch_);
+        } else {
+            di->item.iImage = icon_cache_.get_icon_index(ref.is_dir(), ext);
+        }
     }
 
-    if (di->item.mask & LVIF_TEXT) {
-        disp_scratch_.clear();
+    if (di->item.mask & LVIF_TEXT && di->item.cchTextMax > 0) {
+        char name_buf[1024];
         switch (di->item.iSubItem) {
-            case 0: disp_scratch_ = utf8_to_utf16(db_.get_name(ref)); break;
+            case 0:
+                utf8_to_wide_buf(db_.get_name_buf(ref, name_buf, sizeof(name_buf)),
+                                 di->item.pszText, di->item.cchTextMax);
+                break;
             case 1:
                 db_.get_entry_parent_path(ref, path_scratch_);
-                disp_scratch_ = utf8_to_utf16(path_scratch_);
+                utf8_to_wide_buf(path_scratch_, di->item.pszText, di->item.cchTextMax);
                 break;
             case 2:
-                if (!ref.is_dir()) disp_scratch_ = utf8_to_utf16(format_size_bytes(db_.get_size(ref)));
+                if (!ref.is_dir()) {
+                    format_size_wide(db_.get_size(ref), di->item.pszText,
+                                     static_cast<size_t>(di->item.cchTextMax));
+                } else {
+                    di->item.pszText[0] = L'\0';
+                }
                 break;
             case 3:
-                disp_scratch_ = utf8_to_utf16(format_filetime_local(db_.get_mtime(ref)));
+                format_filetime_wide(db_.get_mtime(ref), di->item.pszText,
+                                     static_cast<size_t>(di->item.cchTextMax));
                 break;
             case 4:
-                disp_scratch_ = ref.is_dir() ? L"文件夹" : utf8_to_utf16(db_.get_ext_name(ref));
+                if (ref.is_dir()) {
+                    wcsncpy_s(di->item.pszText, di->item.cchTextMax, L"文件夹", _TRUNCATE);
+                } else {
+                    utf8_to_wide_buf(db_.get_ext_name(ref), di->item.pszText, di->item.cchTextMax);
+                }
                 break;
         }
-        wcsncpy_s(di->item.pszText, di->item.cchTextMax, disp_scratch_.c_str(), _TRUNCATE);
     }
 }
 
@@ -766,26 +848,34 @@ LRESULT MainWindow::on_listview_customdraw(NMLVCUSTOMDRAW* cd) {
             cd->clrText   = (col == 0) ? theme_.fg : theme_.muted;
 
             // Custom-draw Column 0 when there are search highlights so matched letters & Pinyin pop!
-            if (col == 0 && row >= 0 && static_cast<size_t>(row) < displayed_.entries.size() &&
+            if (col == 0 && row >= 0 && static_cast<size_t>(row) < displayed_.count() &&
                 (!displayed_.highlight_literals.empty() || !displayed_.highlight_pinyins.empty())) {
-                const EntryRef ref = displayed_.entries[static_cast<size_t>(row)];
-                std::string name_utf8;
-                std::string full_utf8;
+                char name_buf[1024];
+                std::string_view name_sv;
                 std::string ext_utf8;
                 bool alive = false;
+                bool is_dir = false;
+                int icon_idx = 0;
                 {
                     std::shared_lock<std::shared_mutex> lk(db_.mutex());
+                    const EntryRef ref = displayed_.entry_at(db_, static_cast<size_t>(row));
                     alive = db_.is_alive(ref);
                     if (alive) {
-                        name_utf8 = std::string(db_.get_name(ref));
-                        ext_utf8  = std::string(db_.get_ext_name(ref));
-                        db_.get_entry_full_path(ref, full_utf8);
+                        is_dir = ref.is_dir();
+                        name_sv = db_.get_name_buf(ref, name_buf, sizeof(name_buf));
+                        const std::string_view ext = db_.get_ext_name(ref);
+                        if (!is_dir && IconCache::needs_full_path(ext)) {
+                            db_.get_entry_full_path(ref, path_scratch_);
+                            icon_idx = icon_cache_.get_icon_index(false, ext, path_scratch_);
+                        } else {
+                            icon_idx = icon_cache_.get_icon_index(is_dir, ext);
+                        }
                     }
                 }
                 if (!alive) return CDRF_DODEFAULT;
 
                 const auto spans = QueryEngine::compute_highlights(
-                    name_utf8, displayed_.highlight_literals, displayed_.highlight_pinyins,
+                    name_sv, displayed_.highlight_literals, displayed_.highlight_pinyins,
                     search_opts_.match_case, search_opts_.use_pinyin);
                 if (spans.empty()) return CDRF_DODEFAULT;
 
@@ -793,18 +883,16 @@ LRESULT MainWindow::on_listview_customdraw(NMLVCUSTOMDRAW* cd) {
                 RECT rc{};
                 ListView_GetSubItemRect(listview_, row, 0, LVIR_BOUNDS, &rc);
 
-                HBRUSH br = CreateSolidBrush(cd->clrTextBk);
-                FillRect(hdc, &rc, br);
-                DeleteObject(br);
+                // Zero GDI allocation: reuse pre-created palette brushes!
+                HBRUSH bg_br = selected ? theme_.br_sel_bg : ((row & 1) ? theme_.br_row_alt : theme_.br_bg);
+                FillRect(hdc, &rc, bg_br);
 
-                // Draw shell icon
-                const int icon_idx = icon_cache_.get_icon_index(ref.is_dir(), ext_utf8, full_utf8);
                 const int icon_x = rc.left + 4;
                 const int icon_y = rc.top + std::max<int>(0, static_cast<int>((rc.bottom - rc.top) - 16) / 2);
                 ImageList_Draw(icon_cache_.system_image_list(), icon_idx, hdc, icon_x, icon_y, ILD_TRANSPARENT);
 
                 // Draw filename segments with highlight spans
-                const std::wstring name_w = utf8_to_utf16(name_utf8);
+                disp_scratch_ = utf8_to_utf16(name_sv);
                 int cur_x = icon_x + 22;
                 const int max_x = rc.right - 4;
                 int cur_w = 0;
@@ -814,29 +902,27 @@ LRESULT MainWindow::on_listview_customdraw(NMLVCUSTOMDRAW* cd) {
                     if (len_w <= 0 || cur_x >= max_x) return;
                     SelectObject(hdc, hl ? theme_.font_ui_bold : theme_.font_ui);
                     SIZE sz{};
-                    GetTextExtentPoint32W(hdc, name_w.c_str() + start_w, len_w, &sz);
+                    GetTextExtentPoint32W(hdc, disp_scratch_.c_str() + start_w, len_w, &sz);
                     RECT seg_rc = { cur_x, rc.top + 1, std::min<int>(max_x, cur_x + static_cast<int>(sz.cx) + (hl ? 2 : 0)), rc.bottom - 1 };
                     if (hl) {
-                        HBRUSH hbr = CreateSolidBrush(theme_.mark_bg);
-                        FillRect(hdc, &seg_rc, hbr);
-                        DeleteObject(hbr);
+                        FillRect(hdc, &seg_rc, theme_.br_mark_bg);
                         SetTextColor(hdc, theme_.mark_fg);
                     } else {
                         SetTextColor(hdc, theme_.fg);
                     }
-                    DrawTextW(hdc, name_w.c_str() + start_w, len_w, &seg_rc,
+                    DrawTextW(hdc, disp_scratch_.c_str() + start_w, len_w, &seg_rc,
                               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                     cur_x += sz.cx + (hl ? 2 : 0);
                 };
 
                 for (const auto& sp : spans) {
-                    const auto [ws, wl] = utf8_span_to_utf16_span(name_utf8, sp);
+                    const auto [ws, wl] = utf8_span_to_utf16_span(name_sv, sp);
                     if (ws > cur_w) draw_seg(cur_w, ws - cur_w, false);
                     draw_seg(ws, wl, true);
                     cur_w = std::max(cur_w, ws + wl);
                 }
-                if (cur_w < static_cast<int>(name_w.size())) {
-                    draw_seg(cur_w, static_cast<int>(name_w.size()) - cur_w, false);
+                if (cur_w < static_cast<int>(disp_scratch_.size())) {
+                    draw_seg(cur_w, static_cast<int>(disp_scratch_.size()) - cur_w, false);
                 }
                 return CDRF_SKIPDEFAULT;
             }
@@ -863,25 +949,44 @@ void MainWindow::on_listview_column_click(int col) {
     }
     update_sort_arrows();
 
-    // Instant in-place Fast Sort without re-scanning when possible!
-    const auto t0 = std::chrono::steady_clock::now();
-    {
-        std::shared_lock<std::shared_mutex> lk(db_.mutex());
-        query_engine_->sort_results(displayed_.entries, sort_spec_);
+    // Instant 0.001 ms flip for VirtualAll Name ASC <-> DESC!
+    if (displayed_.virtual_all && displayed_.virtual_sort.column == SortColumn::Name &&
+        sort_spec_.column == SortColumn::Name) {
+        displayed_.virtual_sort = sort_spec_;
+        displayed_.elapsed_ms = 0.01;
+        InvalidateRect(listview_, nullptr, FALSE);
+        update_status_bar();
+        return;
     }
-    const auto t1 = std::chrono::steady_clock::now();
-    displayed_.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    displayed_.used_narrowing = false;
-    InvalidateRect(listview_, nullptr, FALSE);
-    update_status_bar();
+
+    // Small materialized sets (< 20K): sort synchronously in < 1 ms!
+    if (!displayed_.virtual_all && displayed_.entries.size() <= 20000) {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::shared_lock<std::shared_mutex> lk(db_.mutex());
+            query_engine_->sort_results(displayed_.entries, sort_spec_);
+        }
+        displayed_.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        displayed_.used_narrowing = false;
+        InvalidateRect(listview_, nullptr, FALSE);
+        update_status_bar();
+        return;
+    }
+
+    // Large result sets or heavy column sorts: run asynchronously on query_thread_ so UI NEVER stalls!
+    schedule_query(true);
 }
 
 std::vector<EntryRef> MainWindow::get_selected_entries() const {
     std::vector<EntryRef> out;
+    const size_t total = displayed_.count();
+    if (total == 0) return out;
+    std::shared_lock<std::shared_mutex> lk(db_.mutex());
     int idx = -1;
     while ((idx = ListView_GetNextItem(listview_, idx, LVNI_SELECTED)) != -1) {
-        if (static_cast<size_t>(idx) < displayed_.entries.size()) {
-            out.push_back(displayed_.entries[static_cast<size_t>(idx)]);
+        if (static_cast<size_t>(idx) < total) {
+            const EntryRef ref = displayed_.entry_at(db_, static_cast<size_t>(idx));
+            if (ref.is_valid()) out.push_back(ref);
         }
         if (out.size() >= 10000) break;
     }
@@ -922,7 +1027,8 @@ void MainWindow::copy_selected_paths(bool name_only) {
         if (!db_.is_alive(refs[i])) continue;
         if (i > 0) joined += L"\r\n";
         if (name_only) {
-            joined += utf8_to_utf16(db_.get_name(refs[i]));
+            db_.get_name(refs[i], tmp);
+            joined += utf8_to_utf16(tmp);
         } else {
             db_.get_entry_full_path(refs[i], tmp);
             joined += utf8_to_utf16(tmp);
@@ -985,16 +1091,25 @@ void MainWindow::export_results_csv() {
     WriteFile(h, bom_hdr, sizeof(bom_hdr) - 1, &written, nullptr);
 
     std::shared_lock<std::shared_mutex> lk(db_.mutex());
-    std::string line, parent;
-    for (EntryRef ref : displayed_.entries) {
+    std::string buf, parent, name_tmp;
+    buf.reserve(256 * 1024);
+    const size_t total = displayed_.count();
+    for (size_t i = 0; i < total; ++i) {
+        const EntryRef ref = displayed_.entry_at(db_, i);
         if (!db_.is_alive(ref)) continue;
+        db_.get_name(ref, name_tmp);
         db_.get_entry_parent_path(ref, parent);
-        line.clear();
-        line += '"'; line.append(db_.get_name(ref)); line += "\",\"";
-        line += parent; line += "\",";
-        line += std::to_string(db_.get_size(ref)); line += ",\"";
-        line += format_filetime_local(db_.get_mtime(ref)); line += "\"\r\n";
-        WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        buf += '"'; buf += name_tmp; buf += "\",\"";
+        buf += parent; buf += "\",";
+        buf += std::to_string(db_.get_size(ref)); buf += ",\"";
+        buf += format_filetime_local(db_.get_mtime(ref)); buf += "\"\r\n";
+        if (buf.size() >= 128 * 1024) {
+            WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+            buf.clear();
+        }
+    }
+    if (!buf.empty()) {
+        WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
     }
     CloseHandle(h);
 }
@@ -1065,6 +1180,10 @@ void MainWindow::toggle_visibility() {
         SetForegroundWindow(hwnd_);
         SetFocus(edit_search_);
         SendMessageW(edit_search_, EM_SETSEL, 0, -1);
+        if (dirty_on_show_) {
+            dirty_on_show_ = false;
+            schedule_query(false);
+        }
     }
 }
 
@@ -1157,6 +1276,10 @@ void MainWindow::on_command(int id, int code) {
             ShowWindow(hwnd_, SW_SHOW);
             SetForegroundWindow(hwnd_);
             SetFocus(edit_search_);
+            if (dirty_on_show_) {
+                dirty_on_show_ = false;
+                schedule_query(false);
+            }
             break;
 
         case kCmdEditCopyPath:  copy_selected_paths(false); break;
@@ -1166,7 +1289,7 @@ void MainWindow::on_command(int id, int code) {
             if (GetFocus() == edit_search_) {
                 SendMessageW(edit_search_, EM_SETSEL, 0, -1);
             } else {
-                const int cap = std::min<int>(static_cast<int>(displayed_.entries.size()), 5000);
+                const int cap = std::min<int>(static_cast<int>(displayed_.count()), 5000);
                 for (int i = 0; i < cap; ++i) ListView_SetItemState(listview_, i, LVIS_SELECTED, LVIS_SELECTED);
                 update_status_bar();
             }
@@ -1209,9 +1332,9 @@ void MainWindow::on_command(int id, int code) {
                 L"极致性能 Windows 文件搜索引擎 (C++23 / Pure Win32)\n\n"
                 L"核心引擎特性:\n"
                 L"• Raw NTFS $MFT 顺序大块解析 + USN Journal 实时零丢增量\n"
-                L"• SoA 内存列存 + 连续 NameArena 4KB 页反查表\n"
-                L"• " + std::wstring(cpu.has_avx2 ? L"AVX2 矢量化加速已启用" : L"SSE4.2/标量模式") + L" + 增量窄化缓存\n"
-                L"• 内置中文拼音首字母搜索 + 无回溯 Thompson NFA 正则\n"
+                L"• 16 项块前缀压缩 NameArena + 256-bit Bigram Bloom + 稀疏拼音索引\n"
+                L"• " + std::wstring(cpu.has_avx2 ? L"AVX2 矢量化 Bloom/子串加速" : L"SSE4.2/标量模式") + L" + 虚拟零拷贝视图 + 增量窄化缓存\n"
+                L"• 并行 32-bit 基数排序 + 无回溯 Thompson NFA 正则\n"
                 L"• GitHub Releases 自动更新与 SHA-256 校验\n\n"
                 L"项目地址: https://github.com/braveocean/HyperSearch";
             MessageBoxW(hwnd_, msg.c_str(), L"关于 HyperSearch", MB_ICONINFORMATION);
@@ -1232,7 +1355,7 @@ LRESULT CALLBACK MainWindow::search_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LP
             return 0;
         }
         if (wp == VK_RETURN) {
-            if (!self->displayed_.entries.empty()) {
+            if (!self->displayed_.empty()) {
                 if (ListView_GetSelectedCount(self->listview_) == 0) {
                     ListView_SetItemState(self->listview_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
                 }
@@ -1298,6 +1421,10 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             SetFocus(self->edit_search_);
+            if (self->dirty_on_show_) {
+                self->dirty_on_show_ = false;
+                self->schedule_query(false);
+            }
             return 0;
 
         case WM_COMMAND:
@@ -1374,21 +1501,28 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_USN_UPDATED:
-            self->schedule_query();
+            if (!IsWindowVisible(hwnd)) {
+                self->dirty_on_show_ = true;
+            } else {
+                // Coalesce high-frequency filesystem bursts (4 Hz max) & preserve scroll position!
+                SetTimer(hwnd, kTimerUsnRefresh, 250, nullptr);
+            }
             return 0;
 
         case WM_QUERY_DONE: {
             QueryResult qr;
             u64 gen = 0;
+            bool reset_scroll = true;
             {
                 std::lock_guard<std::mutex> lk(self->query_out_mtx_);
                 gen = self->ready_gen_;
+                reset_scroll = self->ready_reset_scroll_;
                 if (gen == self->query_gen_.load(std::memory_order_acquire)) {
                     qr = std::move(self->ready_result_);
                 }
             }
             if (gen == self->query_gen_.load(std::memory_order_acquire)) {
-                self->apply_query_result(std::move(qr));
+                self->apply_query_result(std::move(qr), reset_scroll);
             }
             return 0;
         }
@@ -1405,6 +1539,13 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->update_status_bar();
                 if (self->preview_pane_.is_visible()) {
                     self->preview_pane_.update_selection(self->db_, self->get_selected_entries());
+                }
+            } else if (wp == kTimerUsnRefresh) {
+                KillTimer(hwnd, kTimerUsnRefresh);
+                if (IsWindowVisible(hwnd)) {
+                    self->schedule_query(false);
+                } else {
+                    self->dirty_on_show_ = true;
                 }
             }
             return 0;

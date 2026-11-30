@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
     hs::u32 num_files = 1000000;
     bool scan_live = false;
     std::string live_root;
+    std::string db_file_arg;
 
     for (int i = 1; i < argc; ++i) {
         std::string_view a(argv[i]);
@@ -34,6 +35,8 @@ int main(int argc, char** argv) {
         } else if (a == "--live" && i + 1 < argc) {
             scan_live = true;
             live_root = argv[++i];
+        } else if (a == "--db" && i + 1 < argc) {
+            db_file_arg = argv[++i];
         }
     }
 
@@ -44,6 +47,60 @@ int main(int argc, char** argv) {
                 hs::cpu_features().has_sse42 ? "YES" : "NO",
                 hs::ThreadPool::global().thread_count());
     std::printf("=============================================================\n\n");
+
+    if (!db_file_arg.empty()) {
+        hs::FileDatabase real_db;
+        bool migrated_v1 = false;
+        auto t0 = Clock::now();
+        const bool ok = hs::DbPersistence::load(real_db, hs::utf8_to_utf16(db_file_arg), &migrated_v1);
+        const double load_ms = ms_since(t0);
+        if (!ok) {
+            std::printf("Failed to load DB: %s\n", db_file_arg.c_str());
+            return 1;
+        }
+        const size_t est_ram = real_db.estimated_memory_bytes();
+        const hs::u64 proc_ram = hs::get_process_memory_bytes();
+        std::printf("[REAL DB] Loaded %u dirs + %u files = %u objects in %.2f ms (migrated_v1=%s)\n",
+                    real_db.live_dir_count(), real_db.live_file_count(), real_db.total_live_count(),
+                    load_ms, migrated_v1 ? "YES" : "NO");
+        std::printf("          Estimated RAM: %.2f MB (%.1f bytes/entry) | Private Bytes: %.2f MB\n\n",
+                    est_ram / 1048576.0,
+                    real_db.total_live_count() ? static_cast<double>(est_ram) / real_db.total_live_count() : 0.0,
+                    proc_ram / 1048576.0);
+
+        hs::QueryEngine qe(real_db);
+        hs::SearchOptions opts_py{}; opts_py.use_pinyin = true;
+        hs::SearchOptions opts_no{}; opts_no.use_pinyin = false;
+        hs::SortSpec s_name{ hs::SortColumn::Name, true };
+        struct RCase { const char* label; const char* q; bool py; hs::SortSpec sort; bool virt; };
+        const RCase cases[] = {
+            { "EMPTY (VirtualAll, Name ASC)",    "",                true,  { hs::SortColumn::Name, true }, true },
+            { "EMPTY (VirtualAll, Name DESC)",   "",                true,  { hs::SortColumn::Name, false }, true },
+            { "EMPTY (VirtualAll, Size DESC)",   "",                true,  { hs::SortColumn::Size, false }, true },
+            { "EMPTY (VirtualAll, MTime DESC)",  "",                true,  { hs::SortColumn::DateModified, false }, true },
+            { "\"hypersearch\" (pinyin=ON)",     "hypersearch",     true,  s_name, true },
+            { "\"config\" (pinyin=ON)",          "config",          true,  s_name, true },
+            { "\"readme.md\" (pinyin=ON)",       "readme.md",       true,  s_name, true },
+            { "\"*.md\" (ext fast-path)",        "*.md",            true,  s_name, true },
+            { "\"ext:cpp;h hyper\" (py=ON)",     "ext:cpp;h hyper", true,  s_name, true },
+            { "\"d:\\engine\\\" (path filter)",  "d:\\engine\\",    true,  s_name, true },
+            { "\"d:\\engine\" (split-slash)",    "d:\\engine",      true,  s_name, true },
+            { "\"size:>500mb\"",                 "size:>500mb",     true,  s_name, true },
+            { "\"wjgl\" (pinyin=ON)",            "wjgl",            true,  s_name, true },
+            { "\"h\" (1-char, pinyin=ON)",       "h",               true,  s_name, true },
+        };
+        std::printf("    %-34s | %10s | %9s | %s\n", "Query", "Matches", "Latency", "Path");
+        std::printf("    -----------------------------------+------------+-----------+----------------\n");
+        for (const auto& c : cases) {
+            qe.invalidate_cache();
+            auto res = qe.execute(c.q, c.py ? opts_py : opts_no, c.sort, nullptr, 0, c.virt);
+            const char* tag = res.used_virtual_all ? "VirtualAll"
+                            : (res.used_narrowing ? "Narrowing"
+                            : (res.used_arena_avx2 ? "Bloom+AVX2" : "Parallel SoA"));
+            std::printf("    %-34s | %10zu | %6.2f ms | %s\n", c.label, res.count(), res.elapsed_ms, tag);
+        }
+        return 0;
+    }
 
     hs::FileDatabase db;
 
@@ -145,15 +202,16 @@ int main(int argc, char** argv) {
                     res.used_narrowing ? "NARROWING HIT" : "FULL SCAN");
     }
 
-    // 5. Fast Sort Switching on 1M results
-    std::printf("\n[5] Fast Sort Switching (Unfiltered 1M Objects)\n");
+    // 5. Fast Sort Switching on 1M results (Virtual Zero-Copy + Materialized)
+    std::printf("\n[5] Fast Sort Switching (Unfiltered 1M Objects, VirtualAll)\n");
     for (auto col : { hs::SortColumn::Name, hs::SortColumn::Size, hs::SortColumn::DateModified }) {
         qe.invalidate_cache();
-        const auto res = qe.execute("", opts, hs::SortSpec{ col, col == hs::SortColumn::Name });
+        const auto res = qe.execute("", opts, hs::SortSpec{ col, col == hs::SortColumn::Name }, nullptr, 0, true);
         const char* cname = (col == hs::SortColumn::Name) ? "Name ASC"
                           : (col == hs::SortColumn::Size) ? "Size DESC" : "DateModified DESC";
-        std::printf("    %-20s -> %7zu entries emitted in %6.2f ms\n",
-                    cname, res.entries.size(), res.elapsed_ms);
+        std::printf("    %-20s -> %7zu entries in %6.2f ms (%s)\n",
+                    cname, res.count(), res.elapsed_ms,
+                    res.used_virtual_all ? "VirtualAll" : "Materialized");
     }
 
     // 6. Optional live filesystem scan benchmark

@@ -126,16 +126,19 @@ int main(int argc, char** argv) {
     }
 
     hs::QueryEngine engine(db);
-    const auto res = engine.execute(query, opts, sort);
+    const auto res = engine.execute(query, opts, sort, nullptr, 0, /*allow_virtual_all=*/true);
 
     std::string full;
-    const size_t n = std::min(limit, res.entries.size());
-    for (size_t i = 0; i < n; ++i) {
-        db.get_entry_full_path(res.entries[i], full);
-        std::printf("%s\n", full.c_str());
+    const size_t n = std::min(limit, res.count());
+    {
+        std::shared_lock<std::shared_mutex> lk(db.mutex());
+        for (size_t i = 0; i < n; ++i) {
+            db.get_entry_full_path(res.entry_at(db, i), full);
+            std::printf("%s\n", full.c_str());
+        }
     }
     std::fprintf(stderr, "[HyperSearch] %zu / %u matches in %.2f ms (AVX2=%s)\n",
-                 res.entries.size(), db.total_live_count(), res.elapsed_ms,
+                 res.count(), db.total_live_count(), res.elapsed_ms,
                  hs::cpu_features().has_avx2 ? "ON" : "OFF");
     return 0;
 }

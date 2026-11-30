@@ -43,6 +43,7 @@ private:
 
     static constexpr int      kHotkeyIdToggle      = 1;
     static constexpr UINT_PTR kTimerSelectionSync  = 101;
+    static constexpr UINT_PTR kTimerUsnRefresh     = 102;
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK search_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -61,9 +62,9 @@ private:
 
     // Background indexing & querying
     void start_indexing(bool force_rebuild);
-    void schedule_query();
+    void schedule_query(bool reset_scroll = true);
     void query_worker_loop();
-    void apply_query_result(QueryResult&& qr);
+    void apply_query_result(QueryResult&& qr, bool reset_scroll);
     void start_silent_update_check();
 
     // UI updates & actions
@@ -133,11 +134,14 @@ private:
     SearchOptions pending_opts_{};
     SortSpec     pending_sort_{};
     u64          pending_gen_ = 0;
+    bool         pending_reset_scroll_ = true;
     std::thread  query_thread_;
 
     std::mutex   query_out_mtx_;
     QueryResult  ready_result_;
     u64          ready_gen_ = 0;
+    bool         ready_reset_scroll_ = true;
+    bool         dirty_on_show_ = false;
 
     // Indexing thread
     std::atomic<bool> cancel_index_{ false };

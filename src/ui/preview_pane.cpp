@@ -233,7 +233,9 @@ void PreviewPane::update_selection(const FileDatabase& db, const std::vector<Ent
 
     std::string full_utf8;
     db.get_entry_full_path(ref, full_utf8);
-    const std::string_view nm = db.get_name(ref);
+    std::string nm_buf;
+    db.get_name(ref, nm_buf);
+    const std::string_view nm = nm_buf;
     const std::string_view ext = db.get_ext_name(ref);
 
     title_ = utf8_to_utf16(nm);

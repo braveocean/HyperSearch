@@ -2,6 +2,7 @@
 #include "core/utf8.h"
 #include <objbase.h>
 #include <shellapi.h>
+#include <chrono>
 
 namespace hs {
 
@@ -35,28 +36,38 @@ void IconCache::stop() {
     if (worker_.joinable()) worker_.join();
 }
 
-int IconCache::get_icon_index(bool is_dir, std::string_view ext_lower, const std::string& full_path) {
+int IconCache::get_icon_index(bool is_dir, std::string_view ext_lower, std::string_view full_path) {
     if (is_dir) return default_dir_icon_;
     if (ext_lower.empty()) return default_file_icon_;
 
-    // For .exe/.ico/.lnk, per-file icons differ; for all other extensions, cache by ".ext" (near-100% hit rate!)
-    const bool per_file = (ext_lower == "exe" || ext_lower == "ico" || ext_lower == "lnk");
-    std::string key = per_file ? full_path : ("." + std::string(ext_lower));
+    const bool per_file = needs_full_path(ext_lower);
+    // Stack buffer for ".ext" avoids heap allocation on 99.9% cache hits!
+    char ext_buf[64];
+    std::string_view key_sv;
+    if (per_file) {
+        key_sv = full_path;
+    } else if (ext_lower.size() + 1 < sizeof(ext_buf)) {
+        ext_buf[0] = '.';
+        std::memcpy(ext_buf + 1, ext_lower.data(), ext_lower.size());
+        key_sv = std::string_view(ext_buf, ext_lower.size() + 1);
+    } else {
+        return default_file_icon_;
+    }
 
     std::lock_guard<std::mutex> lk(mtx_);
-    auto it = cache_.find(key);
+    auto it = cache_.find(key_sv);
     if (it != cache_.end()) {
         return it->second >= 0 ? it->second : default_file_icon_;
     }
 
-    // Cap cache size to keep RAM tiny
     if (cache_.size() > 8192) cache_.clear();
-    cache_.emplace(key, -1); // mark in-flight
+    std::string key_owned(key_sv);
+    cache_.emplace(key_owned, -1); // mark in-flight
 
     if (queue_.size() < 256) {
         std::wstring query_target = per_file ? utf8_to_utf16(full_path)
                                              : (L"f." + utf8_to_utf16(ext_lower));
-        queue_.emplace_back(std::move(key), std::move(query_target));
+        queue_.emplace_back(std::move(key_owned), std::move(query_target));
         cv_.notify_one();
     }
     return default_file_icon_;
@@ -64,14 +75,19 @@ int IconCache::get_icon_index(bool is_dir, std::string_view ext_lower, const std
 
 void IconCache::worker_loop() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    auto last_notify = std::chrono::steady_clock::now();
+    bool pending_notify = false;
+
     while (running_.load(std::memory_order_relaxed)) {
         std::pair<std::string, std::wstring> job;
+        bool queue_empty_after = false;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             cv_.wait(lk, [&] { return !queue_.empty() || !running_.load(); });
             if (!running_.load()) break;
             job = std::move(queue_.front());
             queue_.pop_front();
+            queue_empty_after = queue_.empty();
         }
 
         const bool is_ext_only = (!job.first.empty() && job.first[0] == '.');
@@ -86,11 +102,23 @@ void IconCache::worker_loop() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             cache_[job.first] = icon_idx;
+            queue_empty_after = queue_.empty();
         }
 
-        if (notify_hwnd_ && IsWindow(notify_hwnd_)) {
-            PostMessageW(notify_hwnd_, notify_msg_, 0, 0);
+        // Coalesce WM_ICON_READY notifications: post when queue drains or every 35ms
+        pending_notify = true;
+        const auto now = std::chrono::steady_clock::now();
+        if (queue_empty_after ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_notify).count() >= 35) {
+            if (notify_hwnd_ && IsWindow(notify_hwnd_)) {
+                PostMessageW(notify_hwnd_, notify_msg_, 0, 0);
+            }
+            last_notify = now;
+            pending_notify = false;
         }
+    }
+    if (pending_notify && notify_hwnd_ && IsWindow(notify_hwnd_)) {
+        PostMessageW(notify_hwnd_, notify_msg_, 0, 0);
     }
     CoUninitialize();
 }

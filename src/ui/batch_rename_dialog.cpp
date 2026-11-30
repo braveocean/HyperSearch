@@ -202,7 +202,7 @@ int show_batch_rename_dialog(HWND parent, HINSTANCE hinst, const ThemePalette& t
             RenameItem ri;
             ri.ref = r;
             ri.dir_utf8 = pdir;
-            ri.old_name = std::string(db.get_name(r));
+            ri.old_name = db.get_name_str(r);
             ri.new_name = ri.old_name;
             st.items.push_back(std::move(ri));
         }

@@ -1,3 +1,4 @@
+#include "core/block_arena.h"
 #include "core/pinyin.h"
 #include "core/simd_search.h"
 #include "core/utf8.h"
@@ -9,6 +10,7 @@
 #include "updater/updater.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -217,7 +219,7 @@ void test_database_query_and_persistence() {
     HS_EXPECT(!r_ext.entries.empty(), "ext:cpp;h vulkan !test finds results");
     for (auto ref : r_ext.entries) {
         const auto ext = db.get_ext_name(ref);
-        const auto nm  = db.get_name(ref);
+        const auto nm  = db.get_name_str(ref);
         HS_EXPECT((ext == "cpp" || ext == "h"), "ext filter respected");
         HS_EXPECT(!hs::contains_nocase_simd(nm, "test"), "!test respected");
     }
@@ -260,6 +262,146 @@ void test_database_query_and_persistence() {
     hs::QueryEngine qe2(db2);
     auto r_py2 = qe2.execute("xmjg", opts, sort);
     HS_EXPECT(r_py2.entries.size() >= 1, "Loaded DB retains Pinyin search (xmjg -> 项目架构设计.pdf)");
+    HS_EXPECT(r_py2.used_arena_avx2, "Pinyin-enabled ASCII query engages Bloom+AVX2 fast path");
+
+    // 8. VirtualAll parity (clean + after live delete, rename, USN create)
+    {
+        auto v_clean = qe2.execute("", opts, sort, nullptr, 0, true);
+        auto m_clean = qe2.execute("", opts, sort, nullptr, 0, false);
+        HS_EXPECT(v_clean.used_virtual_all, "Empty unfiltered query uses VirtualAll");
+        HS_EXPECT(v_clean.count() == m_clean.entries.size(), "VirtualAll count matches materialized");
+        bool all_eq = true;
+        for (size_t i = 0; i < m_clean.entries.size(); ++i) {
+            if (v_clean.entry_at(db2, i) != m_clean.entries[i]) { all_eq = false; break; }
+        }
+        HS_EXPECT(all_eq, "VirtualAll row-by-row matches materialized Name ASC");
+
+        // Mutate: delete 2 files, rename 1 file, create 1 file via USN
+        db2.mark_entry_deleted(hs::EntryRef::make_file(10));
+        db2.mark_entry_deleted(hs::EntryRef::make_file(500));
+        db2.update_entry_name(hs::EntryRef::make_file(100), "aaa_renamed_top.cpp");
+        std::vector<hs::FsChangeEvent> batch;
+        hs::FsChangeEvent ev{};
+        ev.volume_id = 0;
+        ev.kind = hs::FsChangeKind::Create;
+        ev.frn = 9999999ULL;
+        ev.parent_frn = 5;
+        ev.name = "mmm_created_live.txt";
+        ev.file_size = 5000000000ULL; // > 4GB overflow test!
+        ev.date_modified = 134200000000000000ULL;
+        ev.attrs = FILE_ATTRIBUTE_ARCHIVE;
+        batch.push_back(ev);
+        HS_EXPECT(db2.apply_changes(batch, 0, 12345) == 1, "USN create applied cleanly");
+
+        auto v_mut = qe2.execute("", opts, sort, nullptr, 0, true);
+        auto m_mut = qe2.execute("", opts, sort, nullptr, 0, false);
+        HS_EXPECT(v_mut.used_virtual_all, "VirtualAll stays active with live dead+delta+rename");
+        HS_EXPECT(v_mut.count() == m_mut.entries.size(), "Mutated VirtualAll count matches materialized");
+        bool sorted_ok = true;
+        std::string prev_nm, cur_nm;
+        const size_t dc = db2.live_dir_count();
+        for (size_t i = dc; i < v_mut.count(); ++i) {
+            const auto r = v_mut.entry_at(db2, i);
+            if (!db2.is_alive(r) || r.is_dir()) { sorted_ok = false; break; }
+            db2.get_name(r, cur_nm);
+            if (i > dc && hs::compare_nocase_ascii(prev_nm, cur_nm) > 0) { sorted_ok = false; break; }
+            prev_nm = cur_nm;
+        }
+        HS_EXPECT(sorted_ok, "Mutated VirtualAll files remain strictly sorted & alive");
+
+        // Verify >4GB file size roundtrips through size32 overflow & v2 save/load!
+        auto r_big = qe2.execute("mmm_created_live", opts, sort);
+        HS_EXPECT(r_big.entries.size() == 1, "Live-created delta file found via Bloom+AVX2");
+        if (!r_big.entries.empty()) {
+            HS_EXPECT(db2.get_size(r_big.entries[0]) == 5000000000ULL, ">4GB file size preserved exactly");
+        }
+        const std::wstring db_file2 = std::wstring(tmp) + L"hs_unit_test_v2_compact.db";
+        HS_EXPECT(hs::DbPersistence::save(db2, db_file2), "Save compacts & persists v2");
+        hs::FileDatabase db3;
+        HS_EXPECT(hs::DbPersistence::load(db3, db_file2), "Reload compacted v2 succeeds");
+        DeleteFileW(db_file2.c_str());
+        hs::QueryEngine qe3(db3);
+        auto r_big3 = qe3.execute("mmm_created_live", opts, sort);
+        HS_EXPECT(r_big3.entries.size() == 1 && db3.get_size(r_big3.entries[0]) == 5000000000ULL,
+                  ">4GB file size survives v2 save/load");
+        auto r_ren3 = qe3.execute("aaa_renamed_top", opts, sort);
+        HS_EXPECT(r_ren3.entries.size() == 1, "Renamed file survives compaction + v2 reload");
+    }
+
+    // 9. PathSubstr SplitSlash (d:\engine without trailing slash) & DirOnly (d:\engine_0\) & PathOrName parity
+    {
+        auto r_split = qe.execute("d:\\engine_0", opts, sort);
+        size_t expected = 0;
+        std::string fp;
+        for (hs::u32 i = 0; i < db.dirs().size(); ++i) {
+            if (!db.dirs().is_alive(i)) continue;
+            db.get_entry_full_path(hs::EntryRef::make_dir(i), fp);
+            if (hs::contains_nocase_simd(fp, "d:\\engine_0")) ++expected;
+        }
+        for (hs::u32 i = 0; i < db.files().size(); ++i) {
+            if (!db.files().is_alive(i)) continue;
+            db.get_entry_full_path(hs::EntryRef::make_file(i), fp);
+            if (hs::contains_nocase_simd(fp, "d:\\engine_0")) ++expected;
+        }
+        HS_EXPECT(r_split.entries.size() == expected && expected > 0,
+                  "SplitSlash PathSubstr (d:\\engine_0) matches brute-force full-path count exactly");
+
+        auto r_empty = qe.execute("empty:", opts, sort);
+        for (auto ref : r_empty.entries) HS_EXPECT(ref.is_dir(), "empty: returns only dirs");
+    }
+}
+
+void test_block_arena_and_bloom_simd() {
+    std::printf("Running test_block_arena_and_bloom_simd...\n");
+    std::vector<std::string> names;
+    names.reserve(500);
+    for (int i = 0; i < 498; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "asset_prefix_%04d_item.cpp", i);
+        names.emplace_back(buf);
+    }
+    // Include a >255-byte filename to verify 16-bit extended length encoding!
+    names.emplace_back(std::string(310, 'z') + ".txt");
+    names.emplace_back("zzz_中文测试文件名.docx");
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        return hs::compare_nocase_ascii(a, b) < 0;
+    });
+
+    hs::BlockNameArena::Builder bld;
+    bld.reserve(static_cast<hs::u32>(names.size()));
+    for (const auto& s : names) bld.append(s);
+    hs::BlockNameArena arena;
+    bld.finish(arena);
+
+    HS_EXPECT(arena.entry_count() == names.size(), "BlockNameArena entry count");
+    bool decode_ok = true;
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        arena.get_entry(static_cast<hs::u32>(i), out);
+        if (out != names[i]) { decode_ok = false; break; }
+    }
+    HS_EXPECT(decode_ok, "BlockNameArena random decode matches all 500 names including >255B");
+
+    const hs::u32 lb = arena.lower_bound_nocase("asset_prefix_0250_item.cpp");
+    arena.get_entry(lb, out);
+    HS_EXPECT(out == "asset_prefix_0250_item.cpp", "BlockNameArena lower_bound_nocase exact match");
+
+    // Verify AVX2 VPTEST Bloom256 scan matches scalar bitmask check 100%
+    const hs::Bloom256 qmask = hs::compute_bigram_bloom256_nocase("0250");
+    hs::u32 simd_hits[64];
+    size_t next_b = 0;
+    const size_t n_simd = hs::scan_bloom256_range_simd(
+        reinterpret_cast<const hs::u64*>(arena.block_blooms()), 0, arena.block_count(),
+        qmask.w, simd_hits, 64, next_b);
+    size_t n_scalar = 0;
+    bool found_target_block = false;
+    for (hs::u32 b = 0; b < arena.block_count(); ++b) {
+        if (arena.block_blooms()[b].contains_all(qmask)) {
+            if (b == (lb >> hs::BlockNameArena::kBlockShift)) found_target_block = true;
+            ++n_scalar;
+        }
+    }
+    HS_EXPECT(n_simd == n_scalar && found_target_block, "AVX2 VPTEST Bloom256 scan matches scalar with zero false negatives");
 }
 
 void test_updater_json_and_semver() {
@@ -307,6 +449,7 @@ void test_updater_json_and_semver() {
 int main() {
     SetConsoleOutputCP(CP_UTF8);
     test_simd_parity();
+    test_block_arena_and_bloom_simd();
     test_pinyin();
     test_ntfs_mft_parser();
     test_regex_engine();

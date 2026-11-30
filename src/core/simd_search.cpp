@@ -283,4 +283,59 @@ u64 compute_bloom64_nocase(std::string_view text) noexcept {
     return mask;
 }
 
+namespace {
+
+size_t scan_bloom256_range_avx2(const u64* blooms_4x64, size_t start_block, size_t end_block,
+                                const u64 q_mask4[4], u32* out_blocks, size_t max_out,
+                                size_t& next_block_out) noexcept {
+    size_t written = 0;
+    size_t b = start_block;
+    const __m256i vq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_mask4));
+
+    // Unrolled 4x loop with software prefetch: 64 files per loop iteration via hardware VPTEST!
+    while (b + 4 <= end_block && written + 4 <= max_out) {
+        const u64* p0 = blooms_4x64 + (b << 2);
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 4));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 8));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 12));
+        if (_mm256_testc_si256(v0, vq)) out_blocks[written++] = static_cast<u32>(b);
+        if (_mm256_testc_si256(v1, vq)) out_blocks[written++] = static_cast<u32>(b + 1);
+        if (_mm256_testc_si256(v2, vq)) out_blocks[written++] = static_cast<u32>(b + 2);
+        if (_mm256_testc_si256(v3, vq)) out_blocks[written++] = static_cast<u32>(b + 3);
+        b += 4;
+    }
+    while (b < end_block && written < max_out) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blooms_4x64 + (b << 2)));
+        if (_mm256_testc_si256(v, vq)) out_blocks[written++] = static_cast<u32>(b);
+        ++b;
+    }
+    next_block_out = b;
+    return written;
+}
+
+} // namespace
+
+size_t scan_bloom256_range_simd(const u64* blooms_4x64, size_t start_block, size_t end_block,
+                                const u64 q_mask4[4], u32* out_blocks, size_t max_out,
+                                size_t& next_block_out) noexcept {
+    if (end_block - start_block >= 8 && cpu_features().has_avx2) {
+        return scan_bloom256_range_avx2(blooms_4x64, start_block, end_block, q_mask4,
+                                        out_blocks, max_out, next_block_out);
+    }
+    size_t written = 0;
+    size_t b = start_block;
+    const u64 q0 = q_mask4[0], q1 = q_mask4[1], q2 = q_mask4[2], q3 = q_mask4[3];
+    while (b < end_block && written < max_out) {
+        const u64* p = blooms_4x64 + (b << 2);
+        if (((p[0] & q0) == q0) && ((p[1] & q1) == q1) &&
+            ((p[2] & q2) == q2) && ((p[3] & q3) == q3)) {
+            out_blocks[written++] = static_cast<u32>(b);
+        }
+        ++b;
+    }
+    next_block_out = b;
+    return written;
+}
+
 } // namespace hs

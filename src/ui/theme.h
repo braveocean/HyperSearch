@@ -23,6 +23,9 @@ struct ThemePalette {
     HBRUSH   br_bg = nullptr;
     HBRUSH   br_surface = nullptr;
     HBRUSH   br_chrome = nullptr;
+    HBRUSH   br_sel_bg = nullptr;
+    HBRUSH   br_row_alt = nullptr;
+    HBRUSH   br_mark_bg = nullptr;
     HFONT    font_ui = nullptr;
     HFONT    font_ui_bold = nullptr;
     HFONT    font_mono = nullptr;

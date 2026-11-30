@@ -39,4 +39,11 @@ bool wildcard_match(std::string_view text, std::string_view pattern, bool case_s
 // 64-bit character+bigram Bloom signature for block-level pruning (64 bytes per 64 entries = L2 friendly)
 u64 compute_bloom64_nocase(std::string_view text) noexcept;
 
+// AVX2 VPTEST-accelerated 256-bit Bloom filter scan over [start_block, end_block).
+// `blooms` points to contiguous 32-byte (4 x u64) Bloom256 records; `q_mask4` is 4 x u64.
+// Checks 16 files per single VPTEST instruction!
+size_t scan_bloom256_range_simd(const u64* blooms_4x64, size_t start_block, size_t end_block,
+                                const u64 q_mask4[4], u32* out_blocks, size_t max_out,
+                                size_t& next_block_out) noexcept;
+
 } // namespace hs
