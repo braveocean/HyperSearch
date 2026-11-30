@@ -2,6 +2,7 @@
 #include "core/utf8.h"
 
 #include <commctrl.h>
+#include <algorithm>
 #include <regex>
 #include <string>
 #include <unordered_set>
@@ -236,55 +237,71 @@ int show_batch_rename_dialog(HWND parent, HINSTANCE hinst, const ThemePalette& t
 
     apply_dark_titlebar(dlg, theme.dark);
 
-    const int pad = scale_dpi(14, theme.dpi);
-    const int cw = W - pad * 2 - 16;
+    RECT crc{};
+    GetClientRect(dlg, &crc);
+    const int client_w = crc.right - crc.left;
+    const int client_h = crc.bottom - crc.top;
+    const int pad   = scale_dpi(14, theme.dpi);
+    const int gap   = scale_dpi(10, theme.dpi);
+    const int cw    = client_w - pad * 2;
+    const int half  = (cw - gap) / 2;
+    const int lbl_h = scale_dpi(20, theme.dpi);
+    const int ed_h  = scale_dpi(26, theme.dpi);
+    const int chk_h = scale_dpi(22, theme.dpi);
+    const int btn_h = scale_dpi(30, theme.dpi);
     const bool single = (st.items.size() == 1);
 
     HWND lbl1 = CreateWindowExW(0, L"STATIC", single ? L"原文件名:" : L"查找模式 (支持正则):",
-                                WS_CHILD | WS_VISIBLE, pad, pad, cw / 2 - 8, 20, dlg, nullptr, hinst, nullptr);
+                                WS_CHILD | WS_VISIBLE, pad, pad, half, lbl_h, dlg, nullptr, hinst, nullptr);
     HWND lbl2 = CreateWindowExW(0, L"STATIC", single ? L"新文件名:" : L"替换为 ($1/$2 及 {n} 序号):",
-                                WS_CHILD | WS_VISIBLE, pad + cw / 2 + 8, pad, cw / 2 - 8, 20, dlg, nullptr, hinst, nullptr);
+                                WS_CHILD | WS_VISIBLE, pad + half + gap, pad, half, lbl_h, dlg, nullptr, hinst, nullptr);
 
+    const int ed_y = pad + lbl_h + scale_dpi(4, theme.dpi);
     st.edit_find = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
                                    single ? utf8_to_utf16(st.items[0].old_name).c_str() : L"^(.*)\\.([^.]+)$",
                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | (single ? ES_READONLY : 0),
-                                   pad, pad + 22, cw / 2 - 8, 26, dlg,
+                                   pad, ed_y, half, ed_h, dlg,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditFind)), hinst, nullptr);
 
     st.edit_repl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
                                    single ? utf8_to_utf16(st.items[0].old_name).c_str() : L"$1_v2_{n}.$2",
                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                                   pad + cw / 2 + 8, pad + 22, cw / 2 - 8, 26, dlg,
+                                   pad + half + gap, ed_y, half, ed_h, dlg,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditReplace)), hinst, nullptr);
 
+    const int chk_y = ed_y + ed_h + scale_dpi(6, theme.dpi);
     st.chk_regex = CreateWindowExW(0, L"BUTTON", L"使用正则表达式",
                                    WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                   pad, pad + 54, 160, 22, dlg,
+                                   pad, chk_y, scale_dpi(180, theme.dpi), chk_h, dlg,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdChkRegex)), hinst, nullptr);
     SendMessageW(st.chk_regex, BM_SETCHECK, single ? BST_UNCHECKED : BST_CHECKED, 0);
 
+    const int btn_y = client_h - pad - btn_h;
+    const int lv_y  = chk_y + chk_h + scale_dpi(6, theme.dpi);
+    const int lv_h  = std::max(scale_dpi(100, theme.dpi), btn_y - gap - lv_y);
     st.list_preview = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                       WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
-                                      pad, pad + 82, cw, H - pad * 2 - 168, dlg,
+                                      pad, lv_y, cw, lv_h, dlg,
                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdListPreview)), hinst, nullptr);
     ListView_SetExtendedListViewStyle(st.list_preview, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.cx = cw / 2 - 12;
+    col.cx = cw / 2 - scale_dpi(12, theme.dpi);
     col.pszText = const_cast<LPWSTR>(L"原文件名");
     ListView_InsertColumn(st.list_preview, 0, &col);
     col.pszText = const_cast<LPWSTR>(L"新文件名预览");
     ListView_InsertColumn(st.list_preview, 1, &col);
 
-    const int btn_y = H - pad - 68;
+    const int w_ok     = scale_dpi(110, theme.dpi);
+    const int w_cancel = scale_dpi(88, theme.dpi);
     HWND btn_ok = CreateWindowExW(0, L"BUTTON", L"应用重命名",
                                   WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
-                                  pad + cw - 200, btn_y, 96, 30, dlg,
+                                  client_w - pad - w_cancel - gap - w_ok, btn_y, w_ok, btn_h, dlg,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnApply)), hinst, nullptr);
     HWND btn_cancel = CreateWindowExW(0, L"BUTTON", L"取消",
                                       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                      pad + cw - 96, btn_y, 96, 30, dlg,
+                                      client_w - pad - w_cancel, btn_y, w_cancel, btn_h, dlg,
                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnCancel)), hinst, nullptr);
 
     for (HWND c : { lbl1, lbl2, st.edit_find, st.edit_repl, st.chk_regex, st.list_preview, btn_ok, btn_cancel }) {

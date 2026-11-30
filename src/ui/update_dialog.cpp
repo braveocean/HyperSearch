@@ -3,6 +3,7 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -188,8 +189,8 @@ void show_update_dialog(HWND parent, HINSTANCE hinst, const ThemePalette& theme,
     wc.lpszClassName = kUpdateWndClass;
     RegisterClassExW(&wc);
 
-    const int W = scale_dpi(500, theme.dpi);
-    const int H = scale_dpi(340, theme.dpi);
+    const int W = scale_dpi(540, theme.dpi);
+    const int H = scale_dpi(360, theme.dpi);
     RECT prc{};
     GetWindowRect(parent, &prc);
     const int X = prc.left + ((prc.right - prc.left) - W) / 2;
@@ -202,40 +203,55 @@ void show_update_dialog(HWND parent, HINSTANCE hinst, const ThemePalette& theme,
     if (!dlg) return;
     apply_dark_titlebar(dlg, theme.dark);
 
-    const int pad = scale_dpi(14, theme.dpi);
-    const int cw = W - pad * 2 - 16;
+    RECT crc{};
+    GetClientRect(dlg, &crc);
+    const int client_w = crc.right - crc.left;
+    const int client_h = crc.bottom - crc.top;
+    const int pad   = scale_dpi(14, theme.dpi);
+    const int gap   = scale_dpi(8, theme.dpi);
+    const int cw    = client_w - pad * 2;
+    const int lbl_h = scale_dpi(24, theme.dpi);
+    const int prg_h = scale_dpi(18, theme.dpi);
+    const int btn_h = scale_dpi(30, theme.dpi);
+    const int by    = client_h - pad - btn_h;
+    const int prg_y = by - gap - prg_h;
+    const int n_y   = pad + lbl_h + scale_dpi(6, theme.dpi);
+    const int n_h   = std::max(scale_dpi(80, theme.dpi), prg_y - gap - n_y);
 
     st.lbl_status = CreateWindowExW(0, L"STATIC", L"正在连接 GitHub Releases 检查最新版本...",
-                                    WS_CHILD | WS_VISIBLE, pad, pad, cw, 24, dlg,
+                                    WS_CHILD | WS_VISIBLE, pad, pad, cw, lbl_h, dlg,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdStatus)), hinst, nullptr);
 
     st.edit_notes = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-                                    pad, pad + 30, cw, H - pad * 2 - 148, dlg,
+                                    pad, n_y, cw, n_h, dlg,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdNotes)), hinst, nullptr);
 
     st.prog = CreateWindowExW(0, PROGRESS_CLASSW, L"",
                               WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                              pad, H - pad - 108, cw, 18, dlg,
+                              pad, prg_y, cw, prg_h, dlg,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdProgress)), hinst, nullptr);
     SendMessageW(st.prog, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-    const int by = H - pad - 74;
+    const int w_browser = scale_dpi(156, theme.dpi);
+    const int w_action  = scale_dpi(136, theme.dpi);
+    const int w_close   = scale_dpi(84, theme.dpi);
+
     st.btn_browser = CreateWindowExW(0, L"BUTTON", L"打开 GitHub 发布页",
                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                     pad, by, 136, 30, dlg,
+                                     pad, by, w_browser, btn_h, dlg,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnBrowser)), hinst, nullptr);
-
-    st.btn_action = CreateWindowExW(0, L"BUTTON", L"立即更新并重启",
-                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                    pad + cw - 216, by, 124, 30, dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAction)), hinst, nullptr);
-    EnableWindow(st.btn_action, FALSE);
 
     st.btn_close = CreateWindowExW(0, L"BUTTON", L"关闭",
                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                   pad + cw - 84, by, 84, 30, dlg,
+                                   client_w - pad - w_close, by, w_close, btn_h, dlg,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnClose)), hinst, nullptr);
+
+    st.btn_action = CreateWindowExW(0, L"BUTTON", L"立即更新并重启",
+                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                    client_w - pad - w_close - gap - w_action, by, w_action, btn_h, dlg,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnAction)), hinst, nullptr);
+    EnableWindow(st.btn_action, FALSE);
 
     for (HWND c : { st.lbl_status, st.edit_notes, st.btn_browser, st.btn_action, st.btn_close }) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(theme.font_ui), TRUE);
