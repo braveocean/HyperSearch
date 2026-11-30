@@ -1,0 +1,12 @@
+build/
+out/
+.vs/
+*.user
+*.suo
+*.db
+*.db.tmp
+*.exe.old
+*.log
+*.pdb
+*.ilk
+dist/

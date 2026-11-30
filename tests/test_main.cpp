@@ -1,0 +1,314 @@
+#include "core/pinyin.h"
+#include "core/simd_search.h"
+#include "core/utf8.h"
+#include "index/db_persistence.h"
+#include "index/file_database.h"
+#include "ntfs/mft_structures.h"
+#include "query/query_engine.h"
+#include "query/regex_engine.h"
+#include "updater/updater.h"
+
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failed = 0;
+int g_passed = 0;
+
+#define HS_EXPECT(cond, msg)                                                      \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); \
+            ++g_failed;                                                           \
+        } else {                                                                  \
+            ++g_passed;                                                           \
+        }                                                                         \
+    } while (0)
+
+void test_simd_parity() {
+    std::printf("Running test_simd_parity (AVX2=%s)...\n",
+                hs::cpu_features().has_avx2 ? "ON" : "OFF");
+
+    const std::string hay =
+        "D:\\Engine\\Source\\Renderer\\Vulkan\\Pipeline\\VeryLongDirectoryName_2026\\Vulkan_Shader_Manager_Impl.cpp";
+
+    const char* needles[] = {
+        "vulkan", "VULKAN", "shader", "Manager", "Impl.cpp", "VeryLong",
+        "d:\\engine", "2026", "not_present_xyz", "a", "Z", ".cpp", "Pipeline\\VeryLong"
+    };
+    for (const char* raw : needles) {
+        const std::string low = hs::to_lower_ascii(raw);
+        HS_EXPECT(hs::find_nocase_simd(hay, low) == hs::find_nocase_scalar(hay, low),
+                  "AVX2 nocase must match scalar");
+        HS_EXPECT(hs::find_case_simd(hay, raw) == hs::find_case_scalar(hay, raw),
+                  "AVX2 case must match scalar");
+    }
+
+    HS_EXPECT(hs::wildcard_match("mft_raw_reader.cpp", "mft_*.cpp", false), "wildcard basic");
+    HS_EXPECT(hs::wildcard_match("File1.txt", "file?.txt", false), "wildcard ?");
+    HS_EXPECT(!hs::wildcard_match("File12.txt", "file?.txt", false), "wildcard ? negative");
+    HS_EXPECT(hs::contains_whole_word("vulkan_shader_test.cpp", "shader", false), "whole word underscore");
+    HS_EXPECT(hs::contains_whole_word("render-pass.hlsl", "pass", false), "whole word hyphen");
+    HS_EXPECT(!hs::contains_whole_word("renderer.cpp", "render", false), "whole word negative");
+}
+
+void test_pinyin() {
+    std::printf("Running test_pinyin...\n");
+    hs::init_pinyin_table();
+
+    const std::string py1 = hs::extract_pinyin_initials("文件管理方案.docx");
+    HS_EXPECT(py1 == "wjglfa.docx", "Pinyin initials for 文件管理方案.docx");
+
+    const std::string py2 = hs::extract_pinyin_initials("项目架构设计.pdf");
+    HS_EXPECT(py2 == "xmjgsj.pdf", "Pinyin initials for 项目架构设计.pdf");
+
+    const std::string py3 = hs::extract_pinyin_initials("pure_ascii_file.cpp");
+    HS_EXPECT(py3.empty(), "Pure ASCII should produce empty Pinyin (0 bytes overhead)");
+
+    const auto span = hs::find_pinyin_highlight_span("文件管理方案.docx", "wjgl");
+    HS_EXPECT(span.start == 0 && span.length == 12, "Pinyin highlight UTF-8 byte span (4 CJK chars = 12 bytes)");
+}
+
+void test_ntfs_mft_parser() {
+    std::printf("Running test_ntfs_mft_parser...\n");
+
+    // 1. Test NTFS data-run decoding: 2 extents (len=16 @ LCN 0x100, len=32 @ LCN 0x100 - 0x20 = 0xE0)
+    const hs::u8 runs[] = {
+        0x21, 0x10, 0x00, 0x01,       // len=0x10 (1B), lcn_delta=+0x0100 (2B)
+        0x11, 0x20, 0xE0,             // len=0x20 (1B), lcn_delta=-0x20 (1B signed = 0xE0)
+        0x00
+    };
+    std::vector<hs::MftExtent> exts;
+    HS_EXPECT(hs::decode_data_runs(runs, sizeof(runs), exts), "decode_data_runs succeeds");
+    HS_EXPECT(exts.size() == 2, "2 extents decoded");
+    if (exts.size() == 2) {
+        HS_EXPECT(exts[0].lcn == 0x100 && exts[0].cluster_count == 0x10, "extent 0 values");
+        HS_EXPECT(exts[1].lcn == 0xE0  && exts[1].cluster_count == 0x20, "extent 1 negative delta");
+    }
+
+    // 2. Synthesize a valid 1024-byte NTFS MFT FILE record with USA fixup, $SI, $FN, $DATA
+    std::vector<hs::u8> rec(1024, 0);
+    auto* hdr = reinterpret_cast<hs::MftRecordHeader*>(rec.data());
+    hdr->magic = hs::kMftMagicFile;
+    hdr->usa_offset = 48;
+    hdr->usa_count  = 3; // USN + 2 sectors (512B * 2)
+    hdr->attrs_offset = 56;
+    hdr->flags = hs::kMftFlagInUse;
+    hdr->bytes_used = 1024;
+    hdr->bytes_allocated = 1024;
+    hdr->record_number = 42;
+
+    // USA fixup sequence
+    auto* usa = reinterpret_cast<hs::u16*>(rec.data() + 48);
+    usa[0] = 0x1234; // USN
+    usa[1] = 0xAAAA; // original last 2 bytes of sector 0
+    usa[2] = 0xBBBB; // original last 2 bytes of sector 1
+    *reinterpret_cast<hs::u16*>(rec.data() + 510)  = 0x1234;
+    *reinterpret_cast<hs::u16*>(rec.data() + 1022) = 0x1234;
+
+    hs::u32 off = 56;
+
+    // $STANDARD_INFORMATION (0x10)
+    {
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrStandardInfo;
+        a->length = 72;
+        a->non_resident = 0;
+        a->resident.value_offset = 24;
+        a->resident.value_length = sizeof(hs::MftStandardInfo);
+        auto* si = reinterpret_cast<hs::MftStandardInfo*>(rec.data() + off + 24);
+        si->creation_time   = 134000000000000000ULL;
+        si->modified_time   = 134100000000000000ULL;
+        si->file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+        off += a->length;
+    }
+
+    // $FILE_NAME (0x30): "vulkan_core.cpp"
+    {
+        const wchar_t fname[] = L"vulkan_core.cpp";
+        const hs::u8 nchars = 15;
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrFileName;
+        a->length = 128;
+        a->non_resident = 0;
+        a->resident.value_offset = 24;
+        a->resident.value_length = static_cast<hs::u32>(offsetof(hs::MftFileNameAttr, name) + nchars * 2);
+        auto* fn = reinterpret_cast<hs::MftFileNameAttr*>(rec.data() + off + 24);
+        fn->parent_dir_ref = 5;
+        fn->name_length = nchars;
+        fn->name_namespace = 1; // Win32
+        std::memcpy(fn->name, fname, nchars * 2);
+        off += a->length;
+    }
+
+    // $DATA (0x80, non-resident, 1234567 bytes)
+    {
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrData;
+        a->length = 72;
+        a->non_resident = 1;
+        a->name_length = 0;
+        a->non_res.lowest_vcn = 0;
+        a->non_res.data_size = 1234567ULL;
+        off += a->length;
+    }
+
+    // End marker
+    *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+    hs::ParsedMftRecord parsed;
+    HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 42, parsed), "parse_mft_record succeeds");
+    HS_EXPECT(parsed.in_use && !parsed.is_dir, "record is live file");
+    HS_EXPECT(parsed.data_size == 1234567ULL, "parsed non-resident $DATA size");
+    HS_EXPECT(parsed.date_modified == 134100000000000000ULL, "parsed $SI modified time");
+    HS_EXPECT(parsed.names.size() == 1 && parsed.names[0].name_utf8 == "vulkan_core.cpp", "parsed $FN name");
+    HS_EXPECT(*reinterpret_cast<hs::u16*>(rec.data() + 510) == 0xAAAA, "USA sector 0 fixup restored");
+    HS_EXPECT(*reinterpret_cast<hs::u16*>(rec.data() + 1022) == 0xBBBB, "USA sector 1 fixup restored");
+}
+
+void test_regex_engine() {
+    std::printf("Running test_regex_engine...\n");
+    hs::RegexEngine re;
+    HS_EXPECT(re.compile("^mft_.*\\.h$", false), "compile ^mft_.*\\.h$");
+    HS_EXPECT(re.literal_prefilter() == "mft_", "AVX2 literal prefilter extracted");
+    HS_EXPECT(re.search("mft_parser.h"), "match mft_parser.h");
+    HS_EXPECT(re.search("MFT_RAW_READER.H"), "nocase match MFT_RAW_READER.H");
+    HS_EXPECT(!re.search("my_mft_parser.h"), "anchored ^ rejects prefix");
+    HS_EXPECT(!re.search("mft_parser.cpp"), "anchored $ rejects .cpp");
+
+    hs::RegexEngine re2;
+    HS_EXPECT(re2.compile("(vulkan|dx12)_[a-z]+_[0-9]{2,4}\\.cpp", false), "compile alternation + quantifiers");
+    HS_EXPECT(re2.search("vulkan_pass_042.cpp"), "match vulkan_pass_042.cpp");
+    HS_EXPECT(re2.search("dx12_node_99.cpp"), "match dx12_node_99.cpp");
+    HS_EXPECT(!re2.search("opengl_pass_042.cpp"), "reject opengl");
+
+    // Pathological backtracking regex (must stay instant in Thompson NFA!)
+    hs::RegexEngine evil;
+    HS_EXPECT(evil.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa", true),
+              "compile pathological regex");
+    HS_EXPECT(evil.search("aaaaaaaaaaaaaaaaaaaa"), "Thompson NFA handles evil pattern linearly");
+}
+
+void test_database_query_and_persistence() {
+    std::printf("Running test_database_query_and_persistence...\n");
+    hs::FileDatabase db;
+    db.build_synthetic(100, 5000);
+    HS_EXPECT(db.live_dir_count() == 101, "100 dirs + root");
+    HS_EXPECT(db.live_file_count() == 5005, "5000 files + 5 hero files");
+
+    hs::QueryEngine qe(db);
+    hs::SearchOptions opts{};
+    hs::SortSpec sort{ hs::SortColumn::Name, true };
+
+    // 1. Substring + AVX2 Arena fast path
+    auto r1 = qe.execute("vulkan_renderer", opts, sort);
+    HS_EXPECT(r1.entries.size() == 1, "find vulkan_renderer.cpp");
+
+    // 2. Chinese Pinyin initial search
+    auto r_py = qe.execute("wjgl", opts, sort);
+    HS_EXPECT(r_py.entries.size() >= 1, "Pinyin search wjgl finds 文件管理方案.docx");
+
+    // 3. Extension filter + OR + NOT
+    auto r_ext = qe.execute("ext:cpp;h vulkan !test", opts, sort);
+    HS_EXPECT(!r_ext.entries.empty(), "ext:cpp;h vulkan !test finds results");
+    for (auto ref : r_ext.entries) {
+        const auto ext = db.get_ext_name(ref);
+        const auto nm  = db.get_name(ref);
+        HS_EXPECT((ext == "cpp" || ext == "h"), "ext filter respected");
+        HS_EXPECT(!hs::contains_nocase_simd(nm, "test"), "!test respected");
+    }
+
+    // 4. Size filter
+    auto r_sz = qe.execute("size:>50mb", opts, sort);
+    for (auto ref : r_sz.entries) {
+        HS_EXPECT(!ref.is_dir() && db.get_size(ref) > 50ULL * 1048576ULL, "size:>50mb respected");
+    }
+
+    // 5. Incremental narrowing cache
+    auto r_n1 = qe.execute("vul", opts, sort);
+    auto r_n2 = qe.execute("vulk", opts, sort);
+    HS_EXPECT(r_n2.used_narrowing, "Narrowing cache engaged on vul -> vulk");
+    HS_EXPECT(r_n2.entries.size() <= r_n1.entries.size(), "Narrowing monotonic");
+
+    // 6. Folder-only & Path filter
+    auto r_dir = qe.execute("folder:render", opts, sort);
+    HS_EXPECT(!r_dir.entries.empty(), "folder:render finds dirs");
+    for (auto ref : r_dir.entries) HS_EXPECT(ref.is_dir(), "folder: returns dirs only");
+
+    // 7. Binary persistence roundtrip (.db Front-Coding)
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring db_file = std::wstring(tmp) + L"hs_unit_test.db";
+    HS_EXPECT(hs::DbPersistence::save(db, db_file), "DbPersistence::save succeeds");
+
+    hs::FileDatabase db2;
+    HS_EXPECT(hs::DbPersistence::load(db2, db_file), "DbPersistence::load succeeds");
+    DeleteFileW(db_file.c_str());
+
+    HS_EXPECT(db2.live_dir_count() == db.live_dir_count(), "Loaded dir count matches");
+    HS_EXPECT(db2.live_file_count() == db.live_file_count(), "Loaded file count matches");
+    hs::QueryEngine qe2(db2);
+    auto r_py2 = qe2.execute("xmjg", opts, sort);
+    HS_EXPECT(r_py2.entries.size() >= 1, "Loaded DB retains Pinyin search (xmjg -> 项目架构设计.pdf)");
+}
+
+void test_updater_json_and_semver() {
+    std::printf("Running test_updater_json_and_semver...\n");
+    const auto v010 = hs::SelfUpdater::parse_semver("v0.1.0");
+    const auto v020 = hs::SelfUpdater::parse_semver("v0.2.0");
+    const auto v100 = hs::SelfUpdater::parse_semver("1.0.0");
+    HS_EXPECT(v020 > v010 && v100 > v020 && !(v010 > v020), "SemVer ordering");
+
+    const char* sample_json = R"({
+      "tag_name": "v0.2.0",
+      "html_url": "https://github.com/braveocean/HyperSearch/releases/tag/v0.2.0",
+      "body": "## What's New\n- Faster AVX2 scan\n- Bug fixes",
+      "assets": [
+        {
+          "name": "HyperSearch.exe",
+          "size": 1548288,
+          "browser_download_url": "https://github.com/braveocean/HyperSearch/releases/download/v0.2.0/HyperSearch.exe"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 180,
+          "browser_download_url": "https://github.com/braveocean/HyperSearch/releases/download/v0.2.0/SHA256SUMS.txt"
+        }
+      ]
+    })";
+
+    const auto rel = hs::SelfUpdater::parse_github_release_json(sample_json, v010);
+    HS_EXPECT(rel.found && rel.update_available, "Release parsed and flagged newer");
+    HS_EXPECT(rel.tag_name == "v0.2.0", "tag_name parsed");
+    HS_EXPECT(rel.exe_asset_name == "HyperSearch.exe", "exe asset matched");
+    HS_EXPECT(rel.exe_size_bytes == 1548288, "exe asset size parsed");
+    HS_EXPECT(!rel.sha256sums_url.empty(), "SHA256SUMS.txt asset detected");
+
+    const char* sums =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  HyperSearch.exe\n"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  hs.exe\n";
+    HS_EXPECT(hs::SelfUpdater::extract_expected_sha256(sums, "HyperSearch.exe") ==
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "SHA256SUMS extraction");
+}
+
+} // namespace
+
+int main() {
+    SetConsoleOutputCP(CP_UTF8);
+    test_simd_parity();
+    test_pinyin();
+    test_ntfs_mft_parser();
+    test_regex_engine();
+    test_database_query_and_persistence();
+    test_updater_json_and_semver();
+
+    std::printf("\n========================================\n");
+    std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);
+    std::printf("========================================\n");
+    return g_failed == 0 ? 0 : 1;
+}
