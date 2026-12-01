@@ -11,6 +11,7 @@ namespace shell {
 
 void open_item(HWND hwnd, const std::wstring& full_path);
 void open_containing_folder(const std::wstring& full_path);
+void open_containing_folders(const std::vector<std::wstring>& full_paths);
 void show_properties(HWND hwnd, const std::wstring& full_path);
 
 void copy_text_to_clipboard(HWND hwnd, const std::wstring& text);

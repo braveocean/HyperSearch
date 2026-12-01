@@ -34,6 +34,8 @@ constexpr int kIdBtnPreview      = 1008;
 constexpr int kIdListView        = 1009;
 constexpr int kIdStatusBar       = 1010;
 
+constexpr int kCmdFileOpen       = 2000;
+constexpr int kCmdFileOpenFolder = 2005;
 constexpr int kCmdFileExportCsv  = 2001;
 constexpr int kCmdFileSaveDb     = 2002;
 constexpr int kCmdFileElevate    = 2003;
@@ -216,7 +218,10 @@ void MainWindow::create_menus() {
     menu_bar_ = CreateMenu();
 
     HMENU mFile = CreatePopupMenu();
-    AppendMenuW(mFile, MF_STRING, kCmdFileExportCsv, L"导出搜索结果为 CSV...\tCtrl+S");
+    AppendMenuW(mFile, MF_STRING, kCmdFileOpen,       L"打开(&O)\tEnter");
+    AppendMenuW(mFile, MF_STRING, kCmdFileOpenFolder, L"打开文件所在文件夹(&P)\tCtrl+Enter");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, kCmdFileExportCsv,  L"导出搜索结果为 CSV...\tCtrl+S");
     AppendMenuW(mFile, MF_STRING, kCmdFileSaveDb,    L"立即保存索引快照 (.db)");
     AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
     if (!is_process_elevated()) {
@@ -1015,7 +1020,7 @@ void MainWindow::open_selected() {
 
 void MainWindow::open_selected_folder() {
     const auto paths = get_selected_full_paths();
-    if (!paths.empty()) shell::open_containing_folder(paths[0]);
+    if (!paths.empty()) shell::open_containing_folders(paths);
 }
 
 void MainWindow::copy_selected_paths(bool name_only) {
@@ -1274,7 +1279,9 @@ void MainWindow::on_command(int id, int code) {
             InvalidateRect(listview_, nullptr, TRUE);
             break;
 
-        case kCmdFileExportCsv: export_results_csv(); break;
+        case kCmdFileOpen:       open_selected(); break;
+        case kCmdFileOpenFolder: open_selected_folder(); break;
+        case kCmdFileExportCsv:  export_results_csv(); break;
         case kCmdFileSaveDb:    save_database_now(); break;
         case kCmdFileElevate:   relaunch_as_admin(); break;
         case kCmdFileExit:
