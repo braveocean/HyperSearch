@@ -6,16 +6,18 @@
 namespace hs {
 
 // Ultra-fast binary snapshot persistence:
-// - v3 format: zero-decode direct bulk ReadFile/WriteFile of 16-entry BlockNameArena, Bloom256,
-//   ultra-compact bitmask PinyinIndex (0.56 MB), and compact u32/u16 SoA columns (~250 ms load for 29M!).
-// - v2 / v1 formats: automatic seamless upgrade on load (v2->v3 rebuilds only ~70K CJK masks in ~5 ms!).
+// - v4 format: zero-decode direct bulk ReadFile/WriteFile of ext-stripped BlockNameArena (u32 offsets,
+//   Domain-Partitioned Bloom256), bitmask PinyinIndex, packed FileTable parent_and_flags, frequency-sorted
+//   u8 ext_id, and rank-indexed compact size16 & sparse ctime (~170 ms load & ~660 MB RAM for 29.3M!).
+// - v3 / v2 / v1 formats: automatic seamless upgrade on load (no full disk rescan needed!).
 // - Atomic writes via `.tmp` + MoveFileExW(MOVEFILE_REPLACE_EXISTING).
 class DbPersistence {
 public:
     static constexpr u32 kMagic     = 0x42445348u; // "HSDB"
     static constexpr u32 kVersionV1 = 1u;
     static constexpr u32 kVersionV2 = 2u;
-    static constexpr u32 kVersion   = 3u;
+    static constexpr u32 kVersionV3 = 3u;
+    static constexpr u32 kVersion   = 4u;
 
     static bool save(FileDatabase& db, const std::wstring& path);
     static bool load(FileDatabase& db, const std::wstring& path, bool* out_migrated = nullptr);

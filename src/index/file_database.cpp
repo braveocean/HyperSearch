@@ -82,11 +82,10 @@ void DirTable::clear() {
     pinyin.clear();
     parent_dir.clear();
     mtime32.clear();
-    ctime32.clear();
+    ctime.clear();
     flags.clear();
     frn32.clear();
     mtime_overflow.clear();
-    ctime_overflow.clear();
     frn_overflow.clear();
     dead_base_ids.clear();
 }
@@ -94,28 +93,28 @@ void DirTable::clear() {
 void DirTable::shrink_to_fit() {
     base_names.shrink_to_fit();
     pinyin.shrink_to_fit();
+    ctime.shrink_to_fit();
     // Keep small headroom (4096 slots = ~56 KB) on fixed columns so live creates NEVER trigger 1.5x reallocation!
 }
 
 size_t DirTable::memory_bytes() const noexcept {
-    size_t b = base_names.memory_bytes() + pinyin.memory_bytes();
+    size_t b = base_names.memory_bytes() + pinyin.memory_bytes() + ctime.memory_bytes();
     b += delta_names.capacity_bytes();
     b += delta_name_off.capacity() * sizeof(u32) + delta_name_len.capacity() * sizeof(u16);
     b += parent_dir.capacity() * sizeof(u32);
     b += mtime32.capacity() * sizeof(u32);
-    b += ctime32.capacity() * sizeof(u32);
     b += flags.capacity() * sizeof(u16);
     b += frn32.capacity() * sizeof(u32);
     b += dead_base_ids.capacity() * sizeof(u32);
-    b += (mtime_overflow.size() + ctime_overflow.size() + frn_overflow.size() + renamed_base.size()) * 32;
+    b += (mtime_overflow.size() + frn_overflow.size() + renamed_base.size()) * 32;
     return b;
 }
 
 // --- FileTable ---
 
 void FileTable::mark_dead(u32 i) {
-    if (i >= flags.size() || !unpack_entry_alive(flags[i])) return;
-    flags[i] = set_entry_alive(flags[i], false);
+    if (i >= parent_and_flags.size() || !unpack_file_alive(parent_and_flags[i])) return;
+    parent_and_flags[i] = set_file_alive(parent_and_flags[i], false);
     if (i < base_count()) {
         auto it = std::lower_bound(dead_base_ids.begin(), dead_base_ids.end(), i);
         if (it == dead_base_ids.end() || *it != i) {
@@ -132,16 +131,14 @@ void FileTable::clear() {
     delta_name_len.clear();
     renamed_base.clear();
     pinyin.clear();
-    parent_dir.clear();
-    ext_id.clear();
-    size32.clear();
+    parent_and_flags.clear();
+    parent_dir_hi.clear();
+    exts.clear();
+    sizes.clear();
     mtime32.clear();
-    ctime32.clear();
-    flags.clear();
+    ctime.clear();
     frn32.clear();
-    size_overflow.clear();
     mtime_overflow.clear();
-    ctime_overflow.clear();
     frn_overflow.clear();
     dead_base_ids.clear();
     clear_sort_caches();
@@ -150,7 +147,10 @@ void FileTable::clear() {
 void FileTable::shrink_to_fit() {
     base_names.shrink_to_fit();
     pinyin.shrink_to_fit();
-    // Keep small headroom (4096 slots = ~80 KB) on fixed columns so live creates NEVER trigger 1.5x (+255 MB!) reallocation!
+    exts.shrink_to_fit();
+    sizes.shrink_to_fit();
+    ctime.shrink_to_fit();
+    // Keep small headroom (4096/8192 slots) on fixed columns so live creates NEVER trigger 1.5x reallocation!
 }
 
 void FileTable::clear_sort_caches() const {
@@ -161,19 +161,16 @@ void FileTable::clear_sort_caches() const {
 }
 
 size_t FileTable::memory_bytes() const noexcept {
-    size_t b = base_names.memory_bytes() + pinyin.memory_bytes();
+    size_t b = base_names.memory_bytes() + pinyin.memory_bytes() +
+               exts.memory_bytes() + sizes.memory_bytes() + ctime.memory_bytes();
     b += delta_names.capacity_bytes();
     b += delta_name_off.capacity() * sizeof(u32) + delta_name_len.capacity() * sizeof(u16);
-    b += parent_dir.capacity() * sizeof(u32);
-    b += ext_id.capacity() * sizeof(u16);
-    b += size32.capacity() * sizeof(u32);
+    b += parent_and_flags.capacity() * sizeof(u32);
+    b += parent_dir_hi.capacity() * sizeof(u8);
     b += mtime32.capacity() * sizeof(u32);
-    b += ctime32.capacity() * sizeof(u32);
-    b += flags.capacity() * sizeof(u16);
     b += frn32.capacity() * sizeof(u32);
     b += dead_base_ids.capacity() * sizeof(u32);
-    b += (size_overflow.size() + mtime_overflow.size() + ctime_overflow.size() +
-          frn_overflow.size() + renamed_base.size()) * 32;
+    b += (mtime_overflow.size() + frn_overflow.size() + renamed_base.size()) * 32;
     b += (sort_by_size.capacity() + sort_by_mtime.capacity()) * sizeof(u32);
     return b;
 }
@@ -425,8 +422,8 @@ void parallel_radix_sort_u32_indices(const std::vector<u32>& keys, std::vector<u
 }
 
 // Helper: build BlockNameArena + PinyinIndex in parallel from an ordered sequence of names!
-template <typename NameGetter>
-void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
+template <typename NameGetter, typename ExtGetter>
+void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name, ExtGetter&& get_ext,
                                            BlockNameArena& out_arena,
                                            PinyinIndex& out_pinyin) {
     out_arena.clear();
@@ -444,7 +441,7 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
         b.reserve(count);
         for (u32 i = 0; i < count; ++i) {
             const std::string_view nm = get_name(i);
-            b.append(nm);
+            b.append(nm, get_ext(i));
             if (const u32 mask = compute_pinyin_char_mask(nm); mask != 0) {
                 out_pinyin.append_sorted(i, mask);
             }
@@ -476,7 +473,7 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
             bld.reserve(i1 - i0);
             for (u32 i = i0; i < i1; ++i) {
                 const std::string_view nm = get_name(i);
-                bld.append(nm);
+                bld.append(nm, get_ext(i));
                 if (const u32 mask = compute_pinyin_char_mask(nm); mask != 0) {
                     pyc.ids.push_back(i);
                     pyc.masks.push_back(mask);
@@ -508,6 +505,36 @@ std::string_view FileDatabase::extract_ext(std::string_view filename) noexcept {
         return {};
     }
     return filename.substr(dot + 1);
+}
+
+std::vector<u16> FileDatabase::reorder_exts_by_frequency(ExtInterner& exts, const std::vector<u32>& counts) {
+    const u16 n = exts.count();
+    std::vector<u16> remap(n, 0);
+    if (n <= 1) return remap;
+
+    const auto& old_names = exts.all();
+    std::vector<u16> order;
+    order.reserve(n - 1);
+    for (u16 id = 1; id < n; ++id) order.push_back(id);
+
+    std::sort(order.begin(), order.end(), [&](u16 a, u16 b) {
+        const u32 ca = (a < counts.size()) ? counts[a] : 0u;
+        const u32 cb = (b < counts.size()) ? counts[b] : 0u;
+        if (ca != cb) return ca > cb;
+        return old_names[a] < old_names[b];
+    });
+
+    std::vector<std::string> new_names;
+    new_names.reserve(n);
+    new_names.emplace_back("");
+    for (size_t k = 0; k < order.size(); ++k) {
+        const u16 old_id = order[k];
+        const u16 new_id = static_cast<u16>(k + 1);
+        remap[old_id] = new_id;
+        new_names.push_back(old_names[old_id]);
+    }
+    exts.restore(std::move(new_names));
+    return remap;
 }
 
 void FileDatabase::parallel_sort_by_name(std::vector<u32>& order,
@@ -756,6 +783,7 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
             const u32 oi = dir_order[ni];
             return stage_dir_names.get(stage_dir_off[oi], stage_dir_len[oi]);
         },
+        NoExtLookup{},
         sorted_dirs.base_names, sorted_dirs.pinyin);
 
     stage_dir_names.clear();
@@ -764,12 +792,10 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
 
     sorted_dirs.parent_dir.reserve(final_dirs + 4096);
     sorted_dirs.mtime32.reserve(final_dirs + 4096);
-    sorted_dirs.ctime32.reserve(final_dirs + 4096);
     sorted_dirs.flags.reserve(final_dirs + 4096);
     if (keep_frns) sorted_dirs.frn32.reserve(final_dirs + 4096);
     sorted_dirs.parent_dir.resize(final_dirs);
     sorted_dirs.mtime32.resize(final_dirs);
-    sorted_dirs.ctime32.resize(final_dirs);
     sorted_dirs.flags.resize(final_dirs);
     if (keep_frns) sorted_dirs.frn32.resize(final_dirs);
 
@@ -783,10 +809,6 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
         sorted_dirs.mtime32[ni] = mt;
         if (mt == kCompactOverflow32) sorted_dirs.mtime_overflow[ni] = stage_dir_mtime[oi];
 
-        const u32 ct = pack_filetime32(stage_dir_ctime[oi]);
-        sorted_dirs.ctime32[ni] = ct;
-        if (ct == kCompactOverflow32) sorted_dirs.ctime_overflow[ni] = stage_dir_ctime[oi];
-
         if (keep_frns) {
             const u64 f = stage_dir_frn[oi];
             if (f < kCompactOverflow32) {
@@ -797,6 +819,11 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
             }
         }
     }
+    sorted_dirs.ctime.build_from_getters(
+        final_dirs,
+        [&](u32 ni) noexcept { return pack_filetime32(stage_dir_ctime[dir_order[ni]]); },
+        [&](u32 ni) noexcept { return stage_dir_ctime[dir_order[ni]]; },
+        sorted_dirs.mtime32.data());
     for (auto& root_id : new_vol_roots) {
         if (root_id != kInvalidId && root_id < num_dirs) root_id = old_dir_to_new[root_id];
     }
@@ -807,7 +834,7 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
     std::vector<u16>().swap(stage_dir_flags);
     std::vector<u64>().swap(stage_dir_frn);
 
-    // Pass 4: Parallel Sort & Build Compact FileTable
+    // Pass 4: Parallel Sort & Build Ultra-Compact FileTable
     std::vector<u32> file_order;
     file_order.reserve(num_files);
     for (u32 i = 0; i < num_files; ++i) {
@@ -815,13 +842,27 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
     }
     parallel_sort_by_name(file_order, stage_file_names, stage_file_off, stage_file_len);
 
-    FileTable sorted_files;
     const u32 final_files = static_cast<u32>(file_order.size());
+
+    // Frequency-sort extensions so IDs 1..254 cover ~99% of all files in 1-byte ext_id8!
+    std::vector<u32> ext_counts(new_exts.count(), 0u);
+    for (u32 oi : file_order) {
+        const u16 eid = stage_file_ext[oi];
+        if (eid < ext_counts.size()) ++ext_counts[eid];
+    }
+    const std::vector<u16> ext_remap = reorder_exts_by_frequency(new_exts, ext_counts);
+    std::vector<u32>().swap(ext_counts);
+
+    FileTable sorted_files;
     build_block_arena_and_pinyin_parallel(
         final_files,
         [&](u32 ni) -> std::string_view {
             const u32 oi = file_order[ni];
             return stage_file_names.get(stage_file_off[oi], stage_file_len[oi]);
+        },
+        [&](u32 ni) -> std::string_view {
+            const u16 eid = ext_remap[stage_file_ext[file_order[ni]]];
+            return new_exts.name(eid);
         },
         sorted_files.base_names, sorted_files.pinyin);
 
@@ -829,42 +870,28 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
     std::vector<u32>().swap(stage_file_off);
     std::vector<u16>().swap(stage_file_len);
 
-    sorted_files.parent_dir.reserve(final_files + 4096);
-    sorted_files.ext_id.reserve(final_files + 4096);
-    sorted_files.size32.reserve(final_files + 4096);
-    sorted_files.mtime32.reserve(final_files + 4096);
-    sorted_files.ctime32.reserve(final_files + 4096);
-    sorted_files.flags.reserve(final_files + 4096);
-    if (keep_frns) sorted_files.frn32.reserve(final_files + 4096);
-    sorted_files.parent_dir.resize(final_files);
-    sorted_files.ext_id.resize(final_files);
-    sorted_files.size32.resize(final_files);
+    const bool need_parent_hi = (final_dirs >= kFileParentInvalid24);
+    sorted_files.parent_and_flags.reserve(final_files + 8192);
+    sorted_files.mtime32.reserve(final_files + 8192);
+    if (need_parent_hi) sorted_files.parent_dir_hi.reserve(final_files + 8192);
+    if (keep_frns) sorted_files.frn32.reserve(final_files + 8192);
+    sorted_files.parent_and_flags.resize(final_files);
     sorted_files.mtime32.resize(final_files);
-    sorted_files.ctime32.resize(final_files);
-    sorted_files.flags.resize(final_files);
+    if (need_parent_hi) sorted_files.parent_dir_hi.resize(final_files);
     if (keep_frns) sorted_files.frn32.resize(final_files);
 
     for (u32 ni = 0; ni < final_files; ++ni) {
         const u32 oi = file_order[ni];
-        sorted_files.parent_dir[ni] = old_dir_to_new[stage_file_parent[oi]];
-        sorted_files.ext_id[ni]     = stage_file_ext[oi];
-        sorted_files.flags[ni]      = stage_file_flags[oi];
-
-        const u64 sz = stage_file_size[oi];
-        if (sz < kCompactOverflow32) {
-            sorted_files.size32[ni] = static_cast<u32>(sz);
-        } else {
-            sorted_files.size32[ni] = kCompactOverflow32;
-            sorted_files.size_overflow[ni] = sz;
+        const u32 pdir = old_dir_to_new[stage_file_parent[oi]];
+        const u16 fl = stage_file_flags[oi];
+        sorted_files.parent_and_flags[ni] = pack_file_pf(pdir, unpack_entry_alive(fl), unpack_entry_attrs(fl));
+        if (need_parent_hi) {
+            sorted_files.parent_dir_hi[ni] = (pdir == kInvalidId) ? 0xFFu : static_cast<u8>(pdir >> 24);
         }
 
         const u32 mt = pack_filetime32(stage_file_mtime[oi]);
         sorted_files.mtime32[ni] = mt;
         if (mt == kCompactOverflow32) sorted_files.mtime_overflow[ni] = stage_file_mtime[oi];
-
-        const u32 ct = pack_filetime32(stage_file_ctime[oi]);
-        sorted_files.ctime32[ni] = ct;
-        if (ct == kCompactOverflow32) sorted_files.ctime_overflow[ni] = stage_file_ctime[oi];
 
         if (keep_frns) {
             const u64 f = stage_file_frn[oi];
@@ -876,6 +903,20 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
             }
         }
     }
+
+    sorted_files.exts.build_from_getter(
+        final_files,
+        [&](u32 ni) noexcept { return ext_remap[stage_file_ext[file_order[ni]]]; },
+        8192);
+    sorted_files.sizes.build_from_getter(
+        final_files,
+        [&](u32 ni) noexcept { return stage_file_size[file_order[ni]]; },
+        8192);
+    sorted_files.ctime.build_from_getters(
+        final_files,
+        [&](u32 ni) noexcept { return pack_filetime32(stage_file_ctime[file_order[ni]]); },
+        [&](u32 ni) noexcept { return stage_file_ctime[file_order[ni]]; },
+        sorted_files.mtime32.data());
 
     // Commit atomically under exclusive lock (FRN index & Fast Sort are built LAZILY!)
     {
@@ -897,13 +938,24 @@ void FileDatabase::build_from_scans(std::vector<RawScanResult>&& scans) {
 void FileDatabase::ensure_sort_by_size() const {
     const u64 ep = mutation_epoch_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(sort_cache_mtx_);
-    if (files_.sort_size_epoch == ep && files_.sort_by_size.size() == files_.size()) return;
+    const u32 nf = files_.size();
+    if (files_.sort_size_epoch == ep && files_.sort_by_size.size() == nf) return;
 
-    parallel_radix_sort_u32_indices(files_.size32, files_.sort_by_size);
+    std::vector<u32> size_keys(nf);
+    if (nf >= 131072) {
+        ThreadPool::global().parallel_for(nf, 32768, [&](u32, size_t b, size_t e) {
+            u32* dst = size_keys.data();
+            for (size_t i = b; i < e; ++i) dst[i] = files_.get_size32(static_cast<u32>(i));
+        });
+    } else {
+        for (u32 i = 0; i < nf; ++i) size_keys[i] = files_.get_size32(i);
+    }
+
+    parallel_radix_sort_u32_indices(size_keys, files_.sort_by_size);
     // Exact 64-bit tie-break for the tiny tail of files >= 4 GB
-    if (!files_.size_overflow.empty() && !files_.sort_by_size.empty()) {
+    if (files_.sizes.has_overflow64() && !files_.sort_by_size.empty()) {
         size_t tail = files_.sort_by_size.size();
-        while (tail > 0 && files_.size32[files_.sort_by_size[tail - 1]] == kCompactOverflow32) {
+        while (tail > 0 && size_keys[files_.sort_by_size[tail - 1]] == kCompactOverflow32) {
             --tail;
         }
         if (tail < files_.sort_by_size.size()) {
@@ -984,7 +1036,9 @@ void FileDatabase::ensure_frn_index_locked() {
     if (files_.has_frn()) {
         for (u32 i = 0; i < files_.size(); ++i) {
             if (!files_.is_alive(i)) continue;
-            const u8 v = files_.vol_id(i);
+            const u32 pd = files_.get_parent_dir(i);
+            if (pd >= dirs_.size()) continue;
+            const u8 v = dirs_.vol_id(pd);
             if (v >= nv) continue;
             const u64 f = files_.get_frn(i);
             if (f > max_frn[v]) max_frn[v] = f;
@@ -1012,7 +1066,9 @@ void FileDatabase::ensure_frn_index_locked() {
     if (files_.has_frn()) {
         for (u32 i = 0; i < files_.size(); ++i) {
             if (!files_.is_alive(i)) continue;
-            const u8 v = files_.vol_id(i);
+            const u32 pd = files_.get_parent_dir(i);
+            if (pd >= dirs_.size()) continue;
+            const u8 v = dirs_.vol_id(pd);
             if (v < nv) frn_index_[v].set(files_.get_frn(i), EntryRef::make_file(i).raw);
         }
     }
@@ -1100,12 +1156,10 @@ void FileDatabase::compact() {
     }
     new_dirs.parent_dir.reserve(new_nd + 4096);
     new_dirs.mtime32.reserve(new_nd + 4096);
-    new_dirs.ctime32.reserve(new_nd + 4096);
     new_dirs.flags.reserve(new_nd + 4096);
     if (keep_frns) new_dirs.frn32.reserve(new_nd + 4096);
     new_dirs.parent_dir.resize(new_nd);
     new_dirs.mtime32.resize(new_nd);
-    new_dirs.ctime32.resize(new_nd);
     new_dirs.flags.resize(new_nd);
     if (keep_frns) new_dirs.frn32.resize(new_nd);
 
@@ -1114,15 +1168,18 @@ void FileDatabase::compact() {
         const u32 op = dirs_.parent_dir[oi];
         new_dirs.parent_dir[ni] = (op == kInvalidId) ? kInvalidId : old_dir_to_new[op];
         new_dirs.mtime32[ni]    = dirs_.mtime32[oi];
-        new_dirs.ctime32[ni]    = dirs_.ctime32[oi];
         new_dirs.flags[ni]      = dirs_.flags[oi];
         if (dirs_.mtime32[oi] == kCompactOverflow32) new_dirs.mtime_overflow[ni] = dirs_.get_mtime(oi);
-        if (dirs_.ctime32[oi] == kCompactOverflow32) new_dirs.ctime_overflow[ni] = dirs_.get_ctime(oi);
         if (keep_frns) {
             new_dirs.frn32[ni] = oi < dirs_.frn32.size() ? dirs_.frn32[oi] : 0u;
             if (new_dirs.frn32[ni] == kCompactOverflow32) new_dirs.frn_overflow[ni] = dirs_.get_frn(oi);
         }
     }
+    new_dirs.ctime.build_from_getters(
+        new_nd,
+        [&](u32 ni) noexcept { return dirs_.get_ctime32(dir_order[ni]); },
+        [&](u32 ni) noexcept { return dirs_.get_ctime(dir_order[ni]); },
+        new_dirs.mtime32.data());
     for (auto& r : vol_root_dir_) {
         if (r != kInvalidId && r < old_nd) r = old_dir_to_new[r];
     }
@@ -1134,11 +1191,12 @@ void FileDatabase::compact() {
     file_order.reserve(live_files_.load(std::memory_order_relaxed));
     for (u32 i = 0; i < old_nf; ++i) {
         if (!files_.is_alive(i)) continue;
-        const u32 op = files_.parent_dir[i];
+        const u32 op = files_.get_parent_dir(i);
         if (op == kInvalidId || op >= old_nd || old_dir_to_new[op] == kInvalidId) continue;
         file_order.push_back(i);
     }
 
+    const auto old_ext_lookup = files_.ext_lookup(exts_);
     if (base_sorted_) {
         const u32 bc = files_.base_count();
         std::vector<u32> base_live;
@@ -1153,8 +1211,8 @@ void FileDatabase::compact() {
         } else if (extra.size() <= 8192) {
             std::string sa, sb;
             std::sort(extra.begin(), extra.end(), [&](u32 a, u32 b) {
-                files_.get_name(a, sa);
-                files_.get_name(b, sb);
+                files_.get_name(a, sa, exts_);
+                files_.get_name(b, sb, exts_);
                 return compare_nocase_ascii(sa, sb) < 0;
             });
             // Find exact merge positions using O(log N) lower_bound on base_names!
@@ -1162,8 +1220,8 @@ void FileDatabase::compact() {
             file_order.reserve(base_live.size() + extra.size());
             size_t bi = 0;
             for (u32 ei : extra) {
-                files_.get_name(ei, sb);
-                const u32 lb = files_.base_names.lower_bound_nocase(sb);
+                files_.get_name(ei, sb, exts_);
+                const u32 lb = files_.base_names.lower_bound_nocase(sb, old_ext_lookup);
                 while (bi < base_live.size() && base_live[bi] < lb) {
                     file_order.push_back(base_live[bi++]);
                 }
@@ -1179,7 +1237,7 @@ void FileDatabase::compact() {
             std::vector<u16> tmp_len(old_nf, 0);
             std::string s;
             for (u32 i : file_order) {
-                files_.get_name(i, s);
+                files_.get_name(i, s, exts_);
                 tmp_off[i] = tmp_names.append(s);
                 tmp_len[i] = static_cast<u16>(s.size());
             }
@@ -1191,7 +1249,7 @@ void FileDatabase::compact() {
         std::vector<u16> tmp_len(old_nf, 0);
         std::string s;
         for (u32 i : file_order) {
-            files_.get_name(i, s);
+            files_.get_name(i, s, exts_);
             tmp_off[i] = tmp_names.append(s);
             tmp_len[i] = static_cast<u16>(s.size());
         }
@@ -1199,51 +1257,70 @@ void FileDatabase::compact() {
     }
 
     const u32 new_nf = static_cast<u32>(file_order.size());
+
+    // Frequency-sort extensions into a fresh interner so top 254 always fit in u8 ext_id8!
+    ExtInterner new_exts = exts_;
+    std::vector<u32> ext_counts(new_exts.count(), 0u);
+    for (u32 oi : file_order) {
+        const u16 eid = files_.get_ext_id(oi);
+        if (eid < ext_counts.size()) ++ext_counts[eid];
+    }
+    const std::vector<u16> ext_remap = reorder_exts_by_frequency(new_exts, ext_counts);
+    std::vector<u32>().swap(ext_counts);
+
     FileTable new_files;
     {
-        // Fast sequential streaming rebuild (note: for base_sorted_ with small delta, we decode blocks sequentially!)
         build_block_arena_and_pinyin_parallel(
             new_nf,
             [&](u32 ni) -> std::string_view {
-                // Use thread-local buffer via static thread_local string
                 thread_local std::string tl_nm;
-                files_.get_name(file_order[ni], tl_nm);
+                files_.get_name(file_order[ni], tl_nm, exts_);
                 return tl_nm;
+            },
+            [&](u32 ni) -> std::string_view {
+                return new_exts.name(ext_remap[files_.get_ext_id(file_order[ni])]);
             },
             new_files.base_names, new_files.pinyin);
     }
-    new_files.parent_dir.reserve(new_nf + 4096);
-    new_files.ext_id.reserve(new_nf + 4096);
-    new_files.size32.reserve(new_nf + 4096);
-    new_files.mtime32.reserve(new_nf + 4096);
-    new_files.ctime32.reserve(new_nf + 4096);
-    new_files.flags.reserve(new_nf + 4096);
-    if (keep_frns) new_files.frn32.reserve(new_nf + 4096);
-    new_files.parent_dir.resize(new_nf);
-    new_files.ext_id.resize(new_nf);
-    new_files.size32.resize(new_nf);
+    const bool need_parent_hi = (new_nd >= kFileParentInvalid24);
+    new_files.parent_and_flags.reserve(new_nf + 8192);
+    new_files.mtime32.reserve(new_nf + 8192);
+    if (need_parent_hi) new_files.parent_dir_hi.reserve(new_nf + 8192);
+    if (keep_frns) new_files.frn32.reserve(new_nf + 8192);
+    new_files.parent_and_flags.resize(new_nf);
     new_files.mtime32.resize(new_nf);
-    new_files.ctime32.resize(new_nf);
-    new_files.flags.resize(new_nf);
+    if (need_parent_hi) new_files.parent_dir_hi.resize(new_nf);
     if (keep_frns) new_files.frn32.resize(new_nf);
 
     for (u32 ni = 0; ni < new_nf; ++ni) {
         const u32 oi = file_order[ni];
-        new_files.parent_dir[ni] = old_dir_to_new[files_.parent_dir[oi]];
-        new_files.ext_id[ni]     = files_.ext_id[oi];
-        new_files.size32[ni]     = files_.size32[oi];
-        new_files.mtime32[ni]    = files_.mtime32[oi];
-        new_files.ctime32[ni]    = files_.ctime32[oi];
-        new_files.flags[ni]      = files_.flags[oi];
-        if (files_.size32[oi]  == kCompactOverflow32) new_files.size_overflow[ni]  = files_.get_size(oi);
+        const u32 new_p = old_dir_to_new[files_.get_parent_dir(oi)];
+        new_files.parent_and_flags[ni] = pack_file_pf(new_p, true, files_.attrs(oi));
+        if (need_parent_hi) {
+            new_files.parent_dir_hi[ni] = (new_p == kInvalidId) ? 0xFFu : static_cast<u8>(new_p >> 24);
+        }
+        new_files.mtime32[ni] = files_.mtime32[oi];
         if (files_.mtime32[oi] == kCompactOverflow32) new_files.mtime_overflow[ni] = files_.get_mtime(oi);
-        if (files_.ctime32[oi] == kCompactOverflow32) new_files.ctime_overflow[ni] = files_.get_ctime(oi);
         if (keep_frns) {
             new_files.frn32[ni] = oi < files_.frn32.size() ? files_.frn32[oi] : 0u;
             if (new_files.frn32[ni] == kCompactOverflow32) new_files.frn_overflow[ni] = files_.get_frn(oi);
         }
     }
+    new_files.exts.build_from_getter(
+        new_nf,
+        [&](u32 ni) noexcept { return ext_remap[files_.get_ext_id(file_order[ni])]; },
+        8192);
+    new_files.sizes.build_from_getter(
+        new_nf,
+        [&](u32 ni) noexcept { return files_.get_size(file_order[ni]); },
+        8192);
+    new_files.ctime.build_from_getters(
+        new_nf,
+        [&](u32 ni) noexcept { return files_.get_ctime32(file_order[ni]); },
+        [&](u32 ni) noexcept { return files_.get_ctime(file_order[ni]); },
+        new_files.mtime32.data());
 
+    exts_  = std::move(new_exts);
     files_ = std::move(new_files);
     files_.shrink_to_fit();
     frn_index_.clear();
@@ -1384,10 +1461,11 @@ u32 FileDatabase::find_dir_by_rel_path(u8 vol_id, std::string_view rel_dir) cons
             if (base_sorted_ && bc > 0) {
                 const u32 start_idx = dirs_.base_names.lower_bound_nocase(seg);
                 u32 b = start_idx >> BlockNameArena::kBlockShift;
+                char b0_buf[1024];
                 while (b < nb && found == kInvalidId) {
                     // Stop as soon as block's first entry > seg
                     if (b > (start_idx >> BlockNameArena::kBlockShift) &&
-                        compare_nocase_ascii(dirs_.base_names.block_first_entry(b), seg) > 0) {
+                        compare_nocase_ascii(dirs_.base_names.block_first_entry_buf(b, b0_buf, sizeof(b0_buf)), seg) > 0) {
                         break;
                     }
                     bool past_seg = false;
@@ -1448,13 +1526,15 @@ EntryRef FileDatabase::find_entry_by_rel_path(u8 vol_id, std::string_view rel_pa
     {
         const u32 bc = files_.base_count();
         const u32 nb = files_.base_names.block_count();
+        const auto ext_lk = files_.ext_lookup(exts_);
         if (base_sorted_ && bc > 0) {
-            const u32 start_idx = files_.base_names.lower_bound_nocase(name_part);
+            const u32 start_idx = files_.base_names.lower_bound_nocase(name_part, ext_lk);
             u32 b = start_idx >> BlockNameArena::kBlockShift;
             u32 found = kInvalidId;
+            char b0_buf[1024];
             while (b < nb && found == kInvalidId) {
                 if (b > (start_idx >> BlockNameArena::kBlockShift) &&
-                    compare_nocase_ascii(files_.base_names.block_first_entry(b), name_part) > 0) {
+                    compare_nocase_ascii(files_.base_names.block_first_entry_buf(b, b0_buf, sizeof(b0_buf), ext_lk), name_part) > 0) {
                     break;
                 }
                 bool past = false;
@@ -1462,11 +1542,11 @@ EntryRef FileDatabase::find_entry_by_rel_path(u8 vol_id, std::string_view rel_pa
                     if (idx < start_idx || found != kInvalidId || past) return;
                     const int c = compare_nocase_ascii(nm, name_part);
                     if (c > 0) { past = true; return; }
-                    if (c == 0 && files_.parent_dir[idx] == pdir && files_.is_alive(idx) &&
+                    if (c == 0 && files_.get_parent_dir(idx) == pdir && files_.is_alive(idx) &&
                         !files_.is_renamed_base(idx)) {
                         found = idx;
                     }
-                });
+                }, ext_lk);
                 if (past) break;
                 ++b;
             }
@@ -1474,14 +1554,14 @@ EntryRef FileDatabase::find_entry_by_rel_path(u8 vol_id, std::string_view rel_pa
         }
         if (!files_.renamed_base.empty()) {
             for (const auto& [idx, span] : files_.renamed_base) {
-                if (files_.parent_dir[idx] == pdir && files_.is_alive(idx) &&
-                    compare_nocase_ascii(files_.delta_names.get(span.first, span.second), name_part) == 0) {
+                if (files_.get_parent_dir(idx) == pdir && files_.is_alive(idx) &&
+                    compare_nocase_ascii(files_.delta_names.get(span.off, span.len), name_part) == 0) {
                     return EntryRef::make_file(idx);
                 }
             }
         }
         for (u32 i = bc; i < files_.size(); ++i) {
-            if (files_.parent_dir[i] == pdir && files_.is_alive(i)) {
+            if (files_.get_parent_dir(i) == pdir && files_.is_alive(i)) {
                 const u32 di = i - bc;
                 if (compare_nocase_ascii(files_.delta_names.get(files_.delta_name_off[di], files_.delta_name_len[di]), name_part) == 0) {
                     return EntryRef::make_file(i);
@@ -1498,9 +1578,10 @@ EntryRef FileDatabase::find_entry_by_rel_path(u8 vol_id, std::string_view rel_pa
             const u32 start_idx = dirs_.base_names.lower_bound_nocase(name_part);
             u32 b = start_idx >> BlockNameArena::kBlockShift;
             u32 found = kInvalidId;
+            char b0_buf[1024];
             while (b < nb && found == kInvalidId) {
                 if (b > (start_idx >> BlockNameArena::kBlockShift) &&
-                    compare_nocase_ascii(dirs_.base_names.block_first_entry(b), name_part) > 0) {
+                    compare_nocase_ascii(dirs_.base_names.block_first_entry_buf(b, b0_buf, sizeof(b0_buf)), name_part) > 0) {
                     break;
                 }
                 bool past = false;
@@ -1624,7 +1705,6 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
             const size_t next_cap = dirs_.parent_dir.size() + 4096;
             dirs_.parent_dir.reserve(next_cap);
             dirs_.mtime32.reserve(next_cap);
-            dirs_.ctime32.reserve(next_cap);
             dirs_.flags.reserve(next_cap);
             if (keep_dir_frn) dirs_.frn32.reserve(next_cap);
         }
@@ -1637,9 +1717,7 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
         const u32 mt32 = pack_filetime32(mt);
         dirs_.mtime32.push_back(mt32);
         if (mt32 == kCompactOverflow32) dirs_.mtime_overflow[idx] = mt;
-        const u32 ct32 = pack_filetime32(ct);
-        dirs_.ctime32.push_back(ct32);
-        if (ct32 == kCompactOverflow32) dirs_.ctime_overflow[idx] = ct;
+        dirs_.ctime.push_delta(idx, ct);
         dirs_.flags.push_back(pack_entry_flags(true, vid, attrs | FILE_ATTRIBUTE_DIRECTORY));
         if (keep_dir_frn) {
             if (frn < kCompactOverflow32) dirs_.frn32.push_back(static_cast<u32>(frn));
@@ -1649,16 +1727,15 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
         return idx;
     };
 
-    auto append_file_delta = [&](std::string_view name, u32 pdir, u64 fsz, u64 mt, u64 ct, u32 attrs, u8 vid, u64 frn) -> u32 {
+    auto append_file_delta = [&](std::string_view name, u32 pdir, u64 fsz, u64 mt, u64 ct, u32 attrs, u8, u64 frn) -> u32 {
         const u32 idx = files_.size();
-        if (files_.parent_dir.size() == files_.parent_dir.capacity()) {
-            const size_t next_cap = files_.parent_dir.size() + 8192;
-            files_.parent_dir.reserve(next_cap);
-            files_.ext_id.reserve(next_cap);
-            files_.size32.reserve(next_cap);
+        if (files_.parent_and_flags.size() == files_.parent_and_flags.capacity()) {
+            const size_t next_cap = files_.parent_and_flags.size() + 8192;
+            files_.parent_and_flags.reserve(next_cap);
+            if (!files_.parent_dir_hi.empty()) files_.parent_dir_hi.reserve(next_cap);
+            files_.exts.ext_id8.reserve(next_cap);
+            files_.sizes.size16.reserve(next_cap);
             files_.mtime32.reserve(next_cap);
-            files_.ctime32.reserve(next_cap);
-            files_.flags.reserve(next_cap);
             if (keep_file_frn) files_.frn32.reserve(next_cap);
         }
         files_.delta_name_off.push_back(files_.delta_names.append(name));
@@ -1666,17 +1743,17 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
         if (const u32 mask = compute_pinyin_char_mask(name); mask != 0) {
             files_.pinyin.set_dynamic(idx, mask);
         }
-        files_.parent_dir.push_back(pdir);
-        files_.ext_id.push_back(exts_.intern(extract_ext(name)));
-        if (fsz < kCompactOverflow32) files_.size32.push_back(static_cast<u32>(fsz));
-        else { files_.size32.push_back(kCompactOverflow32); files_.size_overflow[idx] = fsz; }
+        files_.parent_and_flags.push_back(pack_file_pf(pdir, true, attrs));
+        if (!files_.parent_dir_hi.empty() || (pdir != kInvalidId && pdir >= kFileParentInvalid24)) [[unlikely]] {
+            if (files_.parent_dir_hi.empty()) files_.parent_dir_hi.assign(idx, 0);
+            files_.parent_dir_hi.push_back((pdir == kInvalidId) ? 0xFFu : static_cast<u8>(pdir >> 24));
+        }
+        files_.exts.push_delta(idx, exts_.intern(extract_ext(name)));
+        files_.sizes.push_delta(idx, fsz);
         const u32 mt32 = pack_filetime32(mt);
         files_.mtime32.push_back(mt32);
         if (mt32 == kCompactOverflow32) files_.mtime_overflow[idx] = mt;
-        const u32 ct32 = pack_filetime32(ct);
-        files_.ctime32.push_back(ct32);
-        if (ct32 == kCompactOverflow32) files_.ctime_overflow[idx] = ct;
-        files_.flags.push_back(pack_entry_flags(true, vid, attrs));
+        files_.ctime.push_delta(idx, ct);
         if (keep_file_frn) {
             if (frn < kCompactOverflow32) files_.frn32.push_back(static_cast<u32>(frn));
             else { files_.frn32.push_back(kCompactOverflow32); files_.frn_overflow[idx] = frn; }
@@ -1709,8 +1786,7 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
                     const auto& fad = prefetched[eidx].fad;
                     const u64 fsz = (static_cast<u64>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
                     const u64 mt  = (static_cast<u64>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
-                    if (fsz < kCompactOverflow32) { files_.size32[i] = static_cast<u32>(fsz); files_.size_overflow.erase(i); }
-                    else { files_.size32[i] = kCompactOverflow32; files_.size_overflow[i] = fsz; }
+                    files_.sizes.update_live(i, fsz);
                     const u32 mt32 = pack_filetime32(mt);
                     files_.mtime32[i] = mt32;
                     if (mt32 == kCompactOverflow32) files_.mtime_overflow[i] = mt;
@@ -1808,14 +1884,16 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
                     const u32 off = files_.delta_names.append(ev.name);
                     const u16 len = static_cast<u16>(ev.name.size());
                     if (i < files_.base_count()) {
-                        files_.renamed_base[i] = { off, len };
+                        auto it = files_.renamed_base.find(i);
+                        const u16 orig_ext = (it != files_.renamed_base.end()) ? it->second.orig_ext_id : files_.get_ext_id(i);
+                        files_.renamed_base[i] = FileTable::RenamedBaseEntry{ off, len, orig_ext };
                     } else {
                         const u32 di = i - files_.base_count();
                         files_.delta_name_off[di] = off;
                         files_.delta_name_len[di] = len;
                     }
-                    files_.parent_dir[i] = pdir;
-                    files_.ext_id[i]     = exts_.intern(extract_ext(ev.name));
+                    files_.set_parent_dir(i, pdir);
+                    files_.exts.update_live(i, exts_.intern(extract_ext(ev.name)));
                     files_.pinyin.set_dynamic(i, compute_pinyin_char_mask(ev.name));
                 }
                 ++applied;
@@ -1826,8 +1904,7 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
                     const auto& fad = prefetched[eidx].fad;
                     const u64 fsz = (static_cast<u64>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
                     mt = (static_cast<u64>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
-                    if (fsz < kCompactOverflow32) { files_.size32[i] = static_cast<u32>(fsz); files_.size_overflow.erase(i); }
-                    else { files_.size32[i] = kCompactOverflow32; files_.size_overflow[i] = fsz; }
+                    files_.sizes.update_live(i, fsz);
                 }
                 const u32 mt32 = pack_filetime32(mt);
                 files_.mtime32[i] = mt32;
@@ -1876,13 +1953,15 @@ bool FileDatabase::update_entry_name(EntryRef ref, std::string_view new_name) {
         const u32 off = files_.delta_names.append(new_name);
         const u16 len = static_cast<u16>(new_name.size());
         if (i < files_.base_count()) {
-            files_.renamed_base[i] = { off, len };
+            auto it = files_.renamed_base.find(i);
+            const u16 orig_ext = (it != files_.renamed_base.end()) ? it->second.orig_ext_id : files_.get_ext_id(i);
+            files_.renamed_base[i] = FileTable::RenamedBaseEntry{ off, len, orig_ext };
         } else {
             const u32 di = i - files_.base_count();
             files_.delta_name_off[di] = off;
             files_.delta_name_len[di] = len;
         }
-        files_.ext_id[i] = exts_.intern(extract_ext(new_name));
+        files_.exts.update_live(i, exts_.intern(extract_ext(new_name)));
         files_.pinyin.set_dynamic(i, compute_pinyin_char_mask(new_name));
     }
     mutation_epoch_.fetch_add(1, std::memory_order_release);
@@ -1929,7 +2008,7 @@ void FileDatabase::get_dir_path(u32 dir_id, std::string& out) const {
 
 void FileDatabase::get_entry_parent_path(EntryRef ref, std::string& out) const {
     if (!ref.is_valid()) { out.clear(); return; }
-    const u32 pdir = ref.is_dir() ? dirs_.parent_dir[ref.index()] : files_.parent_dir[ref.index()];
+    const u32 pdir = ref.is_dir() ? dirs_.parent_dir[ref.index()] : files_.get_parent_dir(ref.index());
     if (pdir == kInvalidId) {
         out.clear();
         return;
@@ -1943,10 +2022,10 @@ void FileDatabase::get_entry_full_path(EntryRef ref, std::string& out) const {
         get_dir_path(ref.index(), out);
         return;
     }
-    get_dir_path(files_.parent_dir[ref.index()], out);
+    get_dir_path(files_.get_parent_dir(ref.index()), out);
     if (!out.empty() && out.back() != '\\') out.push_back('\\');
     char name_buf[1024];
-    const std::string_view nm = files_.get_name_buf(ref.index(), name_buf, sizeof(name_buf));
+    const std::string_view nm = files_.get_name_buf(ref.index(), name_buf, sizeof(name_buf), exts_);
     out.append(nm.data(), nm.size());
 }
 
@@ -1962,12 +2041,12 @@ u32 FileDatabase::get_dir_depth(u32 dir_id) const noexcept {
 
 std::string_view FileDatabase::get_name_buf(EntryRef ref, char* buf, size_t cap) const noexcept {
     return ref.is_dir() ? dirs_.get_name_buf(ref.index(), buf, cap)
-                        : files_.get_name_buf(ref.index(), buf, cap);
+                        : files_.get_name_buf(ref.index(), buf, cap, exts_);
 }
 
 void FileDatabase::get_name(EntryRef ref, std::string& out) const {
     if (ref.is_dir()) dirs_.get_name(ref.index(), out);
-    else files_.get_name(ref.index(), out);
+    else files_.get_name(ref.index(), out, exts_);
 }
 
 std::string FileDatabase::get_name_str(EntryRef ref) const {
@@ -1981,7 +2060,7 @@ u32 FileDatabase::get_pinyin_mask(EntryRef ref) const noexcept {
 }
 
 u32 FileDatabase::get_parent_dir(EntryRef ref) const noexcept {
-    return ref.is_dir() ? dirs_.parent_dir[ref.index()] : files_.parent_dir[ref.index()];
+    return ref.is_dir() ? dirs_.parent_dir[ref.index()] : files_.get_parent_dir(ref.index());
 }
 
 u64 FileDatabase::get_size(EntryRef ref) const noexcept {
@@ -2005,11 +2084,11 @@ u64 FileDatabase::get_frn(EntryRef ref) const noexcept {
 }
 
 u16 FileDatabase::get_ext_id(EntryRef ref) const noexcept {
-    return ref.is_dir() ? kNoExtId : files_.ext_id[ref.index()];
+    return ref.is_dir() ? kNoExtId : files_.get_ext_id(ref.index());
 }
 
 std::string_view FileDatabase::get_ext_name(EntryRef ref) const noexcept {
-    return ref.is_dir() ? std::string_view{} : exts_.name(files_.ext_id[ref.index()]);
+    return ref.is_dir() ? std::string_view{} : exts_.name(files_.get_ext_id(ref.index()));
 }
 
 bool FileDatabase::is_alive(EntryRef ref) const noexcept {

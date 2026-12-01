@@ -1342,7 +1342,7 @@ void MainWindow::on_command(int id, int code) {
                 L"极致性能 Windows 文件搜索引擎 (C++23 / Pure Win32)\n\n"
                 L"核心引擎特性:\n"
                 L"• Raw NTFS $MFT 顺序大块解析 + USN Journal 实时零丢增量\n"
-                L"• 16 项块前缀压缩 NameArena + 256-bit Bigram Bloom + 稀疏全拼/简拼/模糊拼音索引\n"
+                L"• v4 无损极致紧凑列存 + 分域 256-bit Bigram Bloom + 稀疏全拼/简拼/模糊拼音索引\n"
                 L"• " + std::wstring(cpu.has_avx2 ? L"AVX2 矢量化 Bloom/子串加速" : L"SSE4.2/标量模式") + L" + 虚拟零拷贝视图 + 增量窄化缓存\n"
                 L"• 并行 32-bit 基数排序 + 无回溯 Thompson NFA 正则\n"
                 L"• GitHub Releases 自动更新与 SHA-256 校验\n\n"

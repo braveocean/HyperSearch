@@ -3,6 +3,7 @@
 #include "core/types.h"
 #include "core/arena.h"
 #include "core/block_arena.h"
+#include "core/compact_columns.h"
 #include "core/flat_hash_map.h"
 #include "ntfs/volume_utils.h"
 #include "ntfs/usn_monitor.h"
@@ -19,7 +20,7 @@
 namespace hs {
 
 // Interned lowercase file extension table (u16 ID -> e.g. "cpp", "mp4").
-// ID 0 always represents no extension.
+// ID 0 always represents no extension. IDs 1..254 hold the top 254 most frequent extensions!
 class ExtInterner {
 public:
     ExtInterner();
@@ -40,27 +41,25 @@ private:
 
 // Compact Structure-of-Arrays (SoA) directory table (~10% of filesystem entries).
 // Base entries [0, base_count) are permanently sorted by Name ASC in 16-entry front-coded blocks.
-// Live creations append to the tiny delta tail [base_count, size); in-place renames go in renamed_base.
 struct DirTable {
-    BlockNameArena   base_names;
-    StringArena      delta_names;
-    std::vector<u32> delta_name_off;
-    std::vector<u16> delta_name_len;
+    BlockNameArena     base_names;
+    StringArena        delta_names;
+    std::vector<u32>   delta_name_off;
+    std::vector<u16>   delta_name_len;
     std::unordered_map<u32, std::pair<u32, u16>> renamed_base; // base_idx -> (delta_off, len)
 
-    PinyinIndex      pinyin;
+    PinyinIndex        pinyin;
 
-    std::vector<u32> parent_dir;     // kInvalidId for volume roots
-    std::vector<u32> mtime32;        // compact 1s FILETIME (0xFFFFFFFF -> mtime_overflow)
-    std::vector<u32> ctime32;        // compact 1s FILETIME (0xFFFFFFFF -> ctime_overflow)
-    std::vector<u16> flags;          // bit0=alive, bits1..7=vol_id, bits8..15=packed attrs
-    std::vector<u32> frn32;          // optional (empty when no USN/MFT volumes); 0xFFFFFFFF -> frn_overflow
+    std::vector<u32>   parent_dir;     // kInvalidId for volume roots
+    std::vector<u32>   mtime32;        // compact 1s FILETIME (0xFFFFFFFF -> mtime_overflow)
+    CompactCtimeColumn ctime;          // rank-indexed sparse ctime (-76% RAM vs dense u32!)
+    std::vector<u16>   flags;          // bit0=alive, bits1..7=vol_id, bits8..15=packed attrs
+    std::vector<u32>   frn32;          // optional (empty when no USN/MFT volumes)
 
     std::unordered_map<u32, u64> mtime_overflow;
-    std::unordered_map<u32, u64> ctime_overflow;
     std::unordered_map<u32, u64> frn_overflow;
 
-    std::vector<u32> dead_base_ids;  // sorted list of dead indices < base_count()
+    std::vector<u32>   dead_base_ids;  // sorted list of dead indices < base_count()
 
     [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(parent_dir.size()); }
     [[nodiscard]] u32 base_count() const noexcept { return base_names.entry_count(); }
@@ -79,6 +78,11 @@ struct DirTable {
     [[nodiscard]] inline bool is_renamed_base(u32 i) const noexcept {
         return !renamed_base.empty() && renamed_base.find(i) != renamed_base.end();
     }
+    [[nodiscard]] inline u32 get_parent_dir(u32 i) const noexcept {
+        return parent_dir[i];
+    }
+
+    [[nodiscard]] inline NoExtLookup ext_lookup(const ExtInterner&) const noexcept { return {}; }
 
     [[nodiscard]] inline std::string_view get_name_buf(u32 i, char* buf, size_t cap) const noexcept {
         const u32 bc = base_count();
@@ -93,6 +97,10 @@ struct DirTable {
         }
         const u32 di = i - bc;
         return delta_names.get(delta_name_off[di], delta_name_len[di]);
+    }
+
+    [[nodiscard]] inline std::string_view get_name_buf(u32 i, char* buf, size_t cap, const ExtInterner&) const noexcept {
+        return get_name_buf(i, buf, cap);
     }
 
     inline void get_name(u32 i, std::string& out) const {
@@ -114,6 +122,10 @@ struct DirTable {
         out.assign(sv.data(), sv.size());
     }
 
+    inline void get_name(u32 i, std::string& out, const ExtInterner&) const {
+        get_name(i, out);
+    }
+
     [[nodiscard]] inline u64 get_mtime(u32 i) const noexcept {
         const u32 v = mtime32[i];
         if (v != kCompactOverflow32) [[likely]] return unpack_filetime32(v);
@@ -121,11 +133,12 @@ struct DirTable {
         return it != mtime_overflow.end() ? it->second : 0ULL;
     }
 
+    [[nodiscard]] inline u32 get_ctime32(u32 i) const noexcept {
+        return ctime.get_ctime32(i, mtime32[i]);
+    }
+
     [[nodiscard]] inline u64 get_ctime(u32 i) const noexcept {
-        const u32 v = ctime32[i];
-        if (v != kCompactOverflow32) [[likely]] return unpack_filetime32(v);
-        auto it = ctime_overflow.find(i);
-        return it != ctime_overflow.end() ? it->second : 0ULL;
+        return ctime.get_ctime(i, mtime32[i]);
     }
 
     [[nodiscard]] inline u64 get_frn(u32 i) const noexcept {
@@ -146,31 +159,51 @@ struct DirTable {
     [[nodiscard]] size_t memory_bytes() const noexcept;
 };
 
-// Compact Structure-of-Arrays (SoA) file table (~90% of filesystem entries).
-// Achieves ~31 bytes/entry including compressed filenames, bloom filters, size, mtime, ctime, ext, attrs!
+// Ultra-Compact Structure-of-Arrays (SoA) file table (~90% of filesystem entries).
+// Achieves ~23 bytes/entry including front-coded ext-stripped names, partitioned Bloom256,
+// packed parent_dir+flags (u32), frequency-sorted u8 ext_id, rank-indexed size16 & ctime!
 struct FileTable {
-    BlockNameArena   base_names;
-    StringArena      delta_names;
-    std::vector<u32> delta_name_off;
-    std::vector<u16> delta_name_len;
-    std::unordered_map<u32, std::pair<u32, u16>> renamed_base; // base_idx -> (delta_off, len)
+    struct RenamedBaseEntry {
+        u32 off = 0;
+        u16 len = 0;
+        u16 orig_ext_id = 0; // preserves original base_names ext for lower_bound_nocase!
+    };
 
-    PinyinIndex      pinyin;
+    struct BaseExtLookup {
+        const CompactExtColumn* exts = nullptr;
+        const std::unordered_map<u32, RenamedBaseEntry>* renamed = nullptr;
+        const ExtInterner* interner = nullptr;
 
-    std::vector<u32> parent_dir;
-    std::vector<u16> ext_id;
-    std::vector<u32> size32;         // exact bytes if < 4GB-1; 0xFFFFFFFF -> size_overflow
-    std::vector<u32> mtime32;        // compact 1s FILETIME
-    std::vector<u32> ctime32;        // compact 1s FILETIME
-    std::vector<u16> flags;          // bit0=alive, bits1..7=vol_id, bits8..15=packed attrs
-    std::vector<u32> frn32;          // optional (empty when no USN/MFT volumes)
+        [[nodiscard]] inline std::string_view operator()(u32 idx) const noexcept {
+            if (!renamed->empty()) [[unlikely]] {
+                auto it = renamed->find(idx);
+                if (it != renamed->end()) return interner->name(it->second.orig_ext_id);
+            }
+            return interner->name(exts->get_ext_id(idx));
+        }
+    };
 
-    std::unordered_map<u32, u64> size_overflow;
+    BlockNameArena     base_names;
+    StringArena        delta_names;
+    std::vector<u32>   delta_name_off;
+    std::vector<u16>   delta_name_len;
+    std::unordered_map<u32, RenamedBaseEntry> renamed_base;
+
+    PinyinIndex        pinyin;
+
+    // Packed u32: bits 0..23 = parent_dir (0xFFFFFF = kInvalidId), bit 24 = alive, bits 25..31 = 7 file attrs
+    std::vector<u32>   parent_and_flags;
+    std::vector<u8>    parent_dir_hi;  // EMPTY (0 B) when dir_count < 16,777,214!
+    CompactExtColumn   exts;           // u8 ext_id8 (top 254 = 98.9%) + compact rare table
+    CompactSizeColumn  sizes;          // u16 size16 (<64KB = 88.8%) + rank-indexed large u32[] + >4GB map
+    std::vector<u32>   mtime32;        // compact 1s FILETIME
+    CompactCtimeColumn ctime;          // rank-indexed sparse ctime (-76% RAM!)
+    std::vector<u32>   frn32;          // optional (empty when no USN/MFT volumes)
+
     std::unordered_map<u32, u64> mtime_overflow;
-    std::unordered_map<u32, u64> ctime_overflow;
     std::unordered_map<u32, u64> frn_overflow;
 
-    std::vector<u32> dead_base_ids;  // sorted list of dead indices < base_count()
+    std::vector<u32>   dead_base_ids;  // sorted list of dead indices < base_count()
 
     // Lazy Fast Sort permutation caches (0 MB until user sorts unfiltered results by Size or DateModified!)
     // Protected by FileDatabase::sort_cache_mtx_
@@ -179,51 +212,73 @@ struct FileTable {
     mutable u64              sort_size_epoch = 0;
     mutable u64              sort_mtime_epoch = 0;
 
-    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(parent_dir.size()); }
+    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(parent_and_flags.size()); }
     [[nodiscard]] u32 base_count() const noexcept { return base_names.entry_count(); }
     [[nodiscard]] u32 delta_count() const noexcept { return size() - base_count(); }
     [[nodiscard]] bool has_frn() const noexcept { return !frn32.empty(); }
 
     [[nodiscard]] inline bool is_alive(u32 i) const noexcept {
-        return unpack_entry_alive(flags[i]);
-    }
-    [[nodiscard]] inline u8 vol_id(u32 i) const noexcept {
-        return unpack_entry_vol(flags[i]);
+        return unpack_file_alive(parent_and_flags[i]);
     }
     [[nodiscard]] inline u32 attrs(u32 i) const noexcept {
-        return unpack_entry_attrs(flags[i]);
+        return unpack_file_attrs(parent_and_flags[i]);
+    }
+    [[nodiscard]] inline u32 get_parent_dir(u32 i) const noexcept {
+        const u32 lo = parent_and_flags[i] & kFileParentMask24;
+        if (parent_dir_hi.empty()) [[likely]] {
+            return (lo == kFileParentInvalid24) ? kInvalidId : lo;
+        }
+        return lo | (static_cast<u32>(parent_dir_hi[i]) << 24);
+    }
+    inline void set_parent_dir(u32 i, u32 pdir) {
+        if (pdir != kInvalidId && pdir >= kFileParentInvalid24) [[unlikely]] {
+            if (parent_dir_hi.empty()) parent_dir_hi.assign(parent_and_flags.size(), 0);
+            parent_dir_hi[i] = static_cast<u8>(pdir >> 24);
+            parent_and_flags[i] = (parent_and_flags[i] & ~kFileParentMask24) | (pdir & kFileParentMask24);
+        } else {
+            const u32 lo = (pdir == kInvalidId) ? kFileParentInvalid24 : pdir;
+            parent_and_flags[i] = (parent_and_flags[i] & ~kFileParentMask24) | lo;
+            if (!parent_dir_hi.empty()) [[unlikely]] {
+                parent_dir_hi[i] = (pdir == kInvalidId) ? 0xFFu : 0u;
+            }
+        }
     }
     [[nodiscard]] inline bool is_renamed_base(u32 i) const noexcept {
         return !renamed_base.empty() && renamed_base.find(i) != renamed_base.end();
     }
 
-    [[nodiscard]] inline std::string_view get_name_buf(u32 i, char* buf, size_t cap) const noexcept {
+    [[nodiscard]] inline BaseExtLookup ext_lookup(const ExtInterner& interner) const noexcept {
+        return BaseExtLookup{ &exts, &renamed_base, &interner };
+    }
+
+    [[nodiscard]] inline std::string_view get_name_buf(u32 i, char* buf, size_t cap,
+                                                       const ExtInterner& interner) const noexcept {
         const u32 bc = base_count();
         if (i < bc) {
             if (!renamed_base.empty()) [[unlikely]] {
                 auto it = renamed_base.find(i);
                 if (it != renamed_base.end()) {
-                    return delta_names.get(it->second.first, it->second.second);
+                    return delta_names.get(it->second.off, it->second.len);
                 }
             }
-            return base_names.get_entry_buf(i, buf, cap);
+            return base_names.get_entry_buf(i, buf, cap, ext_lookup(interner));
         }
         const u32 di = i - bc;
         return delta_names.get(delta_name_off[di], delta_name_len[di]);
     }
 
-    inline void get_name(u32 i, std::string& out) const {
+    inline void get_name(u32 i, std::string& out, const ExtInterner& interner) const {
         const u32 bc = base_count();
         if (i < bc) {
             if (!renamed_base.empty()) [[unlikely]] {
                 auto it = renamed_base.find(i);
                 if (it != renamed_base.end()) {
-                    const auto sv = delta_names.get(it->second.first, it->second.second);
+                    const auto sv = delta_names.get(it->second.off, it->second.len);
                     out.assign(sv.data(), sv.size());
                     return;
                 }
             }
-            base_names.get_entry(i, out);
+            base_names.get_entry(i, out, ext_lookup(interner));
             return;
         }
         const u32 di = i - bc;
@@ -231,11 +286,16 @@ struct FileTable {
         out.assign(sv.data(), sv.size());
     }
 
+    [[nodiscard]] inline u16 get_ext_id(u32 i) const noexcept {
+        return exts.get_ext_id(i);
+    }
+
     [[nodiscard]] inline u64 get_size(u32 i) const noexcept {
-        const u32 v = size32[i];
-        if (v != kCompactOverflow32) [[likely]] return static_cast<u64>(v);
-        auto it = size_overflow.find(i);
-        return it != size_overflow.end() ? it->second : 0ULL;
+        return sizes.get_size(i);
+    }
+
+    [[nodiscard]] inline u32 get_size32(u32 i) const noexcept {
+        return sizes.get_size32(i);
     }
 
     [[nodiscard]] inline u64 get_mtime(u32 i) const noexcept {
@@ -245,11 +305,12 @@ struct FileTable {
         return it != mtime_overflow.end() ? it->second : 0ULL;
     }
 
+    [[nodiscard]] inline u32 get_ctime32(u32 i) const noexcept {
+        return ctime.get_ctime32(i, mtime32[i]);
+    }
+
     [[nodiscard]] inline u64 get_ctime(u32 i) const noexcept {
-        const u32 v = ctime32[i];
-        if (v != kCompactOverflow32) [[likely]] return unpack_filetime32(v);
-        auto it = ctime_overflow.find(i);
-        return it != ctime_overflow.end() ? it->second : 0ULL;
+        return ctime.get_ctime(i, mtime32[i]);
     }
 
     [[nodiscard]] inline u64 get_frn(u32 i) const noexcept {
@@ -271,11 +332,10 @@ struct FileTable {
     [[nodiscard]] size_t memory_bytes() const noexcept;
 };
 
-// Compact per-volume FRN lookup table (4 B/entry direct array instead of 28 B/entry FlatU64Map!)
-// Built LAZILY only when NTFS USN events actually arrive (0 MB in non-admin / CLI mode!).
+// Compact per-volume FRN lookup table (built LAZILY only when NTFS USN events arrive)
 struct VolumeFrnIndex {
-    std::vector<u32> direct;   // direct[frn] = EntryRef.raw (or kInvalidId)
-    FlatU64Map       overflow; // fallback for sparse / >direct.size() FRNs
+    std::vector<u32> direct;
+    FlatU64Map       overflow;
 
     void clear() {
         std::vector<u32>().swap(direct);
@@ -283,27 +343,19 @@ struct VolumeFrnIndex {
     }
 
     [[nodiscard]] u32 find(u64 frn) const noexcept {
-        if (frn < direct.size()) {
-            return direct[static_cast<size_t>(frn)];
-        }
+        if (frn < direct.size()) return direct[static_cast<size_t>(frn)];
         if (const u32* p = overflow.find(frn)) return *p;
         return kInvalidId;
     }
 
     void set(u64 frn, u32 raw_ref) {
-        if (frn < direct.size()) {
-            direct[static_cast<size_t>(frn)] = raw_ref;
-        } else {
-            overflow.insert_or_assign(frn, raw_ref);
-        }
+        if (frn < direct.size()) direct[static_cast<size_t>(frn)] = raw_ref;
+        else overflow.insert_or_assign(frn, raw_ref);
     }
 
     void erase(u64 frn) noexcept {
-        if (frn < direct.size()) {
-            direct[static_cast<size_t>(frn)] = kInvalidId;
-        } else {
-            overflow.erase(frn);
-        }
+        if (frn < direct.size()) direct[static_cast<size_t>(frn)] = kInvalidId;
+        else overflow.erase(frn);
     }
 
     [[nodiscard]] size_t memory_bytes() const noexcept {
@@ -316,32 +368,20 @@ class FileDatabase {
 public:
     FileDatabase() = default;
 
-    // Replaces entire database from one or more scanned volumes (parallel sort + 16-entry BlockNameArena)
     void build_from_scans(std::vector<RawScanResult>&& scans);
-
-    // Populates database directly for synthetic benchmarks or tests
     void build_synthetic(u32 num_dirs, u32 num_files);
-
-    // Applies batched real-time or offline USN / ReadDirectoryChangesW deltas with ZERO I/O under exclusive lock!
     u32 apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_id, i64 latest_usn);
-
-    // Updates a single entry's filename after in-app F2 rename (immediate zero-wait feedback)
     bool update_entry_name(EntryRef ref, std::string_view new_name);
-
-    // Marks an entry deleted after in-app Delete (immediate zero-wait feedback)
     bool mark_entry_deleted(EntryRef ref);
 
-    // Compacts delta tail / renamed entries / dead entries back into a clean sorted base (called before save if dirty)
     bool needs_compaction() const noexcept;
     void compact();
 
-    // Zero-allocation path reconstruction into caller buffer
     void get_dir_path(u32 dir_id, std::string& out) const;
     void get_entry_parent_path(EntryRef ref, std::string& out) const;
     void get_entry_full_path(EntryRef ref, std::string& out) const;
     [[nodiscard]] u32 get_dir_depth(u32 dir_id) const noexcept;
 
-    // Metadata accessors (caller holds shared lock or accesses immutable snapshot)
     [[nodiscard]] std::string_view get_name_buf(EntryRef ref, char* buf, size_t cap) const noexcept;
     void get_name(EntryRef ref, std::string& out) const;
     [[nodiscard]] std::string get_name_str(EntryRef ref) const;
@@ -369,14 +409,10 @@ public:
 
     [[nodiscard]] size_t estimated_memory_bytes() const noexcept;
 
-    // Lazy Fast Sort builders (caller holds shared_lock on db.mutex(); thread-safe via sort_cache_mtx!)
     void ensure_sort_by_size() const;
     void ensure_sort_by_mtime() const;
 
-    // Populates vol_root_dir_ (fast O(num_vols) or O(num_dirs) scan) and clears lazy FRN index
     void finalize_after_load(u32 live_dirs, u32 live_files, bool base_sorted);
-
-    // Explicitly build/refresh per-volume compact FRN index (called lazily on first USN event)
     void ensure_frn_index_locked();
 
     std::shared_mutex& mutex() const noexcept { return mtx_; }
@@ -396,7 +432,10 @@ public:
 
     static std::string_view extract_ext(std::string_view filename) noexcept;
 
-    // Helper: parallel 8-byte-prefix sort for index arrays
+    // Reorders `exts` by descending frequency so IDs 1..254 cover ~99% of files in u8 ext_id8!
+    // Returns old_id -> new_id remap table.
+    static std::vector<u16> reorder_exts_by_frequency(ExtInterner& exts, const std::vector<u32>& counts);
+
     static void parallel_sort_by_name(std::vector<u32>& order,
                                       const StringArena& arena,
                                       const std::vector<u32>& offs,
@@ -409,12 +448,12 @@ private:
     mutable std::shared_mutex   mtx_;
     mutable std::mutex          sort_cache_mtx_;
     std::vector<VolumeInfo>     volumes_;
-    std::vector<u32>            vol_root_dir_; // vol_id -> DirId of volume root
+    std::vector<u32>            vol_root_dir_;
     DirTable                    dirs_;
     FileTable                   files_;
     ExtInterner                 exts_;
 
-    std::vector<VolumeFrnIndex> frn_index_;    // per-volume lazy FRN -> EntryRef.raw
+    std::vector<VolumeFrnIndex> frn_index_;
     bool                        frn_index_built_ = false;
 
     std::atomic<u32> live_dirs_{ 0 };

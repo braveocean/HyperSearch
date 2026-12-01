@@ -203,14 +203,14 @@ size_t find_nocase_scalar(std::string_view haystack, std::string_view needle_low
     return std::string_view::npos;
 }
 
-size_t find_case_simd(std::string_view haystack, std::string_view needle) noexcept {
+size_t find_case_simd_long(std::string_view haystack, std::string_view needle) noexcept {
     if (haystack.size() >= 32 + needle.size() && cpu_features().has_avx2) {
         return find_case_avx2(haystack.data(), haystack.size(), needle.data(), needle.size());
     }
     return find_case_scalar(haystack, needle);
 }
 
-size_t find_nocase_simd(std::string_view haystack, std::string_view needle_lower) noexcept {
+size_t find_nocase_simd_long(std::string_view haystack, std::string_view needle_lower) noexcept {
     if (haystack.size() >= 32 + needle_lower.size() && cpu_features().has_avx2) {
         return find_nocase_avx2(haystack.data(), haystack.size(), needle_lower.data(), needle_lower.size());
     }
@@ -335,6 +335,72 @@ size_t scan_bloom256_range_simd(const u64* blooms_4x64, size_t start_block, size
         ++b;
     }
     next_block_out = b;
+    return written;
+}
+
+namespace {
+
+size_t scan_u8_eq_avx2(const u8* data, size_t start, size_t end, u8 target,
+                       u32* out_indices, size_t max_out, size_t& next_out) noexcept {
+    size_t written = 0;
+    size_t i = start;
+    const __m256i vtarget = _mm256_set1_epi8(static_cast<char>(target));
+
+    auto emit_mask = [&](u32 mask, size_t base) noexcept {
+        while (mask != 0) {
+            unsigned long bit = 0;
+            _BitScanForward(&bit, mask);
+            out_indices[written++] = static_cast<u32>(base + bit);
+            mask &= (mask - 1u);
+        }
+    };
+
+    // Unrolled 4x32 = 128 files per iteration! When all 128 miss (common), zero branches taken.
+    while (i + 128 <= end && written + 128 <= max_out) {
+        const __m256i c0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)), vtarget);
+        const __m256i c1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32)), vtarget);
+        const __m256i c2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 64)), vtarget);
+        const __m256i c3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 96)), vtarget);
+        const u32 m0 = static_cast<u32>(_mm256_movemask_epi8(c0));
+        const u32 m1 = static_cast<u32>(_mm256_movemask_epi8(c1));
+        const u32 m2 = static_cast<u32>(_mm256_movemask_epi8(c2));
+        const u32 m3 = static_cast<u32>(_mm256_movemask_epi8(c3));
+        if ((m0 | m1 | m2 | m3) != 0) {
+            if (m0) emit_mask(m0, i);
+            if (m1) emit_mask(m1, i + 32);
+            if (m2) emit_mask(m2, i + 64);
+            if (m3) emit_mask(m3, i + 96);
+        }
+        i += 128;
+    }
+    while (i + 32 <= end && written + 32 <= max_out) {
+        const u32 m = static_cast<u32>(_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)), vtarget)));
+        if (m) emit_mask(m, i);
+        i += 32;
+    }
+    while (i < end && written < max_out) {
+        if (data[i] == target) out_indices[written++] = static_cast<u32>(i);
+        ++i;
+    }
+    next_out = i;
+    return written;
+}
+
+} // namespace
+
+size_t scan_u8_eq_simd(const u8* data, size_t start, size_t end, u8 target,
+                       u32* out_indices, size_t max_out, size_t& next_out) noexcept {
+    if (end - start >= 32 && max_out >= 32 && cpu_features().has_avx2) {
+        return scan_u8_eq_avx2(data, start, end, target, out_indices, max_out, next_out);
+    }
+    size_t written = 0;
+    size_t i = start;
+    while (i < end && written < max_out) {
+        if (data[i] == target) out_indices[written++] = static_cast<u32>(i);
+        ++i;
+    }
+    next_out = i;
     return written;
 }
 

@@ -81,7 +81,7 @@ private:
     bool ok_ = true;
 };
 
-// Direct buffered sequential ReadFile reader for zero-page-fault v2 bulk loading!
+// Direct buffered sequential ReadFile reader for zero-page-fault v4 bulk loading!
 class FileSeqReader {
 public:
     explicit FileSeqReader(HANDLE h, u64 file_size) : h_(h), remaining_(file_size) {}
@@ -91,14 +91,12 @@ public:
         if (n > remaining_) return false;
         auto* out = static_cast<u8*>(dst);
         size_t done = 0;
-        // Drain small buffer first
         if (buf_pos_ < buf_len_) {
             const size_t take = std::min(n, buf_len_ - buf_pos_);
             std::memcpy(out, buf_.data() + buf_pos_, take);
             buf_pos_ += take;
             done += take;
         }
-        // Large reads go straight into caller vector (ZERO double copy!)
         while (done < n) {
             const size_t left = n - done;
             if (left >= 65536) {
@@ -181,7 +179,6 @@ private:
     size_t buf_len_ = 0;
 };
 
-// Memory-mapped reader for legacy v1 front-coded migration
 class MemReader {
 public:
     MemReader(const u8* data, size_t size) : data_(data), size_(size) {}
@@ -223,27 +220,36 @@ struct DbHeader {
     u32 ext_count;
     u32 dir_count;
     u32 file_count;
-    u32 flags; // bit 0 = base_sorted, bit 1 = has_dir_frn (v2), bit 2 = has_file_frn (v2)
+    u32 flags; // bit0=base_sorted, bit1=has_dir_frn, bit2=has_file_frn, bit3=has_file_parent_hi
     u32 reserved;
 };
 
-void write_block_arena(BinWriter& w, const BlockNameArena& ba) {
+// --- v4 Zero-Decode Serializers ---
+
+void write_block_arena_v4(BinWriter& w, const BlockNameArena& ba) {
     const u64 data_sz = ba.raw_data().size();
     const u32 nblocks = ba.block_count();
+    const u8 use64 = ba.uses_u64_offsets() ? 1u : 0u;
     w.write_pod(data_sz);
     w.write_pod(nblocks);
+    w.write_pod(use64);
     if (data_sz > 0) w.write_bytes(ba.raw_data().data(), static_cast<size_t>(data_sz));
     if (nblocks > 0) {
-        w.write_bytes(ba.raw_block_off().data(), static_cast<size_t>(nblocks + 1) * sizeof(u64));
+        if (use64) {
+            w.write_bytes(ba.raw_block_off64().data(), static_cast<size_t>(nblocks + 1) * sizeof(u64));
+        } else {
+            w.write_bytes(ba.raw_block_off32().data(), static_cast<size_t>(nblocks + 1) * sizeof(u32));
+        }
         w.write_bytes(ba.raw_block_bloom().data(), static_cast<size_t>(nblocks) * sizeof(Bloom256));
     }
 }
 
-bool read_block_arena(FileSeqReader& r, u32 entry_count, BlockNameArena& ba) {
+bool read_block_arena_v4(FileSeqReader& r, u32 entry_count, BlockNameArena& ba) {
     ba.clear();
     u64 data_sz = 0;
     u32 nblocks = 0;
-    if (!r.read_pod(data_sz) || !r.read_pod(nblocks)) return false;
+    u8 use64 = 0;
+    if (!r.read_pod(data_sz) || !r.read_pod(nblocks) || !r.read_pod(use64)) return false;
     const u32 expected_blocks = entry_count ? ((entry_count + BlockNameArena::kBlockSize - 1u) >> BlockNameArena::kBlockShift) : 0u;
     if (nblocks != expected_blocks) return false;
 
@@ -251,9 +257,14 @@ bool read_block_arena(FileSeqReader& r, u32 entry_count, BlockNameArena& ba) {
     if (data_sz > 0 && !r.read_bytes(ba.raw_data_mut().data(), static_cast<size_t>(data_sz))) return false;
 
     if (nblocks > 0) {
-        ba.raw_block_off_mut().resize(static_cast<size_t>(nblocks) + 1);
+        if (use64) {
+            ba.raw_block_off64_mut().resize(static_cast<size_t>(nblocks) + 1);
+            if (!r.read_bytes(ba.raw_block_off64_mut().data(), (static_cast<size_t>(nblocks) + 1) * sizeof(u64))) return false;
+        } else {
+            ba.raw_block_off32_mut().resize(static_cast<size_t>(nblocks) + 1);
+            if (!r.read_bytes(ba.raw_block_off32_mut().data(), (static_cast<size_t>(nblocks) + 1) * sizeof(u32))) return false;
+        }
         ba.raw_block_bloom_mut().resize(nblocks);
-        if (!r.read_bytes(ba.raw_block_off_mut().data(), (static_cast<size_t>(nblocks) + 1) * sizeof(u64))) return false;
         if (!r.read_bytes(ba.raw_block_bloom_mut().data(), static_cast<size_t>(nblocks) * sizeof(Bloom256))) return false;
     }
     ba.set_entry_count(entry_count);
@@ -283,57 +294,459 @@ bool read_pinyin_index_v3(FileSeqReader& r, PinyinIndex& py) {
     return true;
 }
 
-bool read_pinyin_index_v2_upgrade(FileSeqReader& r, const BlockNameArena& base_names, PinyinIndex& py) {
-    py.clear();
-    u32 cnt = 0, arena_sz = 0;
-    if (!r.read_pod(cnt) || !r.read_pod(arena_sz)) return false;
-    if (arena_sz > 0 && !r.skip_bytes(arena_sz)) return false;
-    if (cnt == 0) return true;
-
-    std::vector<u32> ids(cnt);
-    if (!r.read_bytes(ids.data(), cnt * sizeof(u32))) return false;
-    const size_t skip_meta = static_cast<size_t>(cnt) * (sizeof(u32) + sizeof(u16));
-    if (!r.skip_bytes(skip_meta)) return false;
-
-    std::vector<u32> masks(cnt, 0u);
-    auto& pool = ThreadPool::global();
-    const u32 nthreads = (cnt >= 4096) ? pool.thread_count() : 1u;
-    if (nthreads > 1) {
-        pool.parallel_for(cnt, 1024, [&](u32, size_t b, size_t e) {
-            char buf[1024];
-            for (size_t k = b; k < e; ++k) {
-                const u32 id = ids[k];
-                if (id < base_names.entry_count()) {
-                    masks[k] = compute_pinyin_char_mask(base_names.get_entry_buf(id, buf, sizeof(buf)));
-                }
-            }
-        });
-    } else {
-        char buf[1024];
-        for (u32 k = 0; k < cnt; ++k) {
-            const u32 id = ids[k];
-            if (id < base_names.entry_count()) {
-                masks[k] = compute_pinyin_char_mask(base_names.get_entry_buf(id, buf, sizeof(buf)));
-            }
-        }
+void write_compact_ctime(BinWriter& w, const CompactCtimeColumn& c) {
+    const u32 bc = c.base_count;
+    const u32 dc = static_cast<u32>(c.diff_vals.size());
+    w.write_pod(bc);
+    w.write_pod(dc);
+    const size_t nwords = (static_cast<size_t>(bc) + 63u) >> 6;
+    if (nwords > 0) {
+        w.write_bytes(c.diff_bits.data(), nwords * sizeof(u64));
+        w.write_bytes(c.rank_prefix.data(), nwords * sizeof(u32));
     }
+    if (dc > 0) w.write_bytes(c.diff_vals.data(), dc * sizeof(u32));
+    w.write_overflow_map(c.overflow);
+}
 
-    auto& out_ids = py.entry_ids_mut();
-    auto& out_masks = py.char_masks_mut();
-    out_ids.reserve(cnt);
-    out_masks.reserve(cnt);
-    for (u32 k = 0; k < cnt; ++k) {
-        if (masks[k] != 0) {
-            out_ids.push_back(ids[k]);
-            out_masks.push_back(masks[k]);
-        }
+bool read_compact_ctime(FileSeqReader& r, u32 expected_count, CompactCtimeColumn& c) {
+    c.clear();
+    u32 bc = 0, dc = 0;
+    if (!r.read_pod(bc) || !r.read_pod(dc) || bc != expected_count) return false;
+    c.base_count = bc;
+    const size_t nwords = (static_cast<size_t>(bc) + 63u) >> 6;
+    if (nwords > 0) {
+        c.diff_bits.resize(nwords);
+        c.rank_prefix.resize(nwords);
+        if (!r.read_bytes(c.diff_bits.data(), nwords * sizeof(u64))) return false;
+        if (!r.read_bytes(c.rank_prefix.data(), nwords * sizeof(u32))) return false;
     }
-    py.set_sorted_count(static_cast<u32>(out_ids.size()));
+    if (dc > 0) {
+        c.diff_vals.resize(dc);
+        if (!r.read_bytes(c.diff_vals.data(), dc * sizeof(u32))) return false;
+    }
+    return r.read_overflow_map(c.overflow);
+}
+
+void write_compact_ext(BinWriter& w, const CompactExtColumn& e, u32 file_count) {
+    if (file_count > 0) w.write_bytes(e.ext_id8.data(), file_count * sizeof(u8));
+    const u32 rc = static_cast<u32>(e.rare_ids.size());
+    w.write_pod(rc);
+    if (rc > 0) {
+        w.write_bytes(e.rare_ids.data(), rc * sizeof(u32));
+        w.write_bytes(e.rare_exts.data(), rc * sizeof(u16));
+    }
+}
+
+bool read_compact_ext(FileSeqReader& r, u32 file_count, CompactExtColumn& e, size_t live_pad) {
+    e.clear();
+    if (file_count > 0) {
+        e.ext_id8.reserve(static_cast<size_t>(file_count) + live_pad);
+        e.ext_id8.resize(file_count);
+        if (!r.read_bytes(e.ext_id8.data(), file_count * sizeof(u8))) return false;
+    }
+    u32 rc = 0;
+    if (!r.read_pod(rc)) return false;
+    if (rc > 0) {
+        e.rare_ids.resize(rc);
+        e.rare_exts.resize(rc);
+        if (!r.read_bytes(e.rare_ids.data(), rc * sizeof(u32))) return false;
+        if (!r.read_bytes(e.rare_exts.data(), rc * sizeof(u16))) return false;
+    }
     return true;
 }
 
-// Legacy v1 migration loader: decodes v1 front-coded names directly into compact v2 BlockNameArena!
-// Detects out-of-order delta tail (from v0.1.x live updates) cleanly so base stays 100% sorted!
+void write_compact_size(BinWriter& w, const CompactSizeColumn& s, u32 file_count) {
+    if (file_count > 0) w.write_bytes(s.size16.data(), file_count * sizeof(u16));
+    const u32 lc = static_cast<u32>(s.large_vals.size());
+    w.write_pod(lc);
+    const size_t nwords = (static_cast<size_t>(file_count) + 63u) >> 6;
+    if (nwords > 0) {
+        w.write_bytes(s.large_bits.data(), nwords * sizeof(u64));
+        w.write_bytes(s.large_rank.data(), nwords * sizeof(u32));
+    }
+    if (lc > 0) w.write_bytes(s.large_vals.data(), lc * sizeof(u32));
+    w.write_overflow_map(s.overflow64);
+}
+
+bool read_compact_size(FileSeqReader& r, u32 file_count, CompactSizeColumn& s, size_t live_pad) {
+    s.clear();
+    s.base_count = file_count;
+    if (file_count > 0) {
+        s.size16.reserve(static_cast<size_t>(file_count) + live_pad);
+        s.size16.resize(file_count);
+        if (!r.read_bytes(s.size16.data(), file_count * sizeof(u16))) return false;
+    }
+    u32 lc = 0;
+    if (!r.read_pod(lc)) return false;
+    const size_t nwords = (static_cast<size_t>(file_count) + 63u) >> 6;
+    if (nwords > 0) {
+        s.large_bits.resize(nwords);
+        s.large_rank.resize(nwords);
+        if (!r.read_bytes(s.large_bits.data(), nwords * sizeof(u64))) return false;
+        if (!r.read_bytes(s.large_rank.data(), nwords * sizeof(u32))) return false;
+    }
+    if (lc > 0) {
+        s.large_vals.resize(lc);
+        if (!r.read_bytes(s.large_vals.data(), lc * sizeof(u32))) return false;
+    }
+    return r.read_overflow_map(s.overflow64);
+}
+
+// --- Legacy v2/v3 BlockNameArena decoder + parallel v4 upgrader ---
+
+struct LegacyBlockArena {
+    std::vector<u8>  data;
+    std::vector<u64> block_off;
+    u32              count = 0;
+    u32              nblocks = 0;
+
+    static inline u32 read_len(const u8*& p) noexcept {
+        const u8 b0 = *p++;
+        if (b0 < 0xFFu) return b0;
+        const u32 lo = p[0], hi = p[1];
+        p += 2;
+        return lo | (hi << 8);
+    }
+
+    template <typename Fn>
+    void for_each_in_block(u32 b, Fn&& fn) const {
+        const u32 base_idx = b << BlockNameArena::kBlockShift;
+        if (base_idx >= count) return;
+        const u32 n = std::min<u32>(BlockNameArena::kBlockSize, count - base_idx);
+        const u8* p = data.data() + block_off[b];
+
+        char stack_buf[1024];
+        std::string heap_buf;
+        bool use_heap = false;
+        u32 cur_len = read_len(p);
+
+        if (cur_len <= sizeof(stack_buf)) {
+            if (cur_len > 0) std::memcpy(stack_buf, p, cur_len);
+            p += cur_len;
+            fn(base_idx, std::string_view(stack_buf, cur_len));
+        } else {
+            use_heap = true;
+            heap_buf.assign(reinterpret_cast<const char*>(p), cur_len);
+            p += cur_len;
+            fn(base_idx, std::string_view(heap_buf));
+        }
+
+        for (u32 s = 1; s < n; ++s) {
+            const u32 sh = *p++;
+            const u32 slen = read_len(p);
+            const u32 total = sh + slen;
+            if (!use_heap && total <= sizeof(stack_buf)) {
+                if (slen > 0) std::memcpy(stack_buf + sh, p, slen);
+                p += slen;
+                cur_len = total;
+                fn(base_idx + s, std::string_view(stack_buf, cur_len));
+            } else {
+                if (!use_heap) {
+                    heap_buf.assign(stack_buf, std::min<u32>(cur_len, sh));
+                    use_heap = true;
+                }
+                heap_buf.resize(total);
+                if (slen > 0) std::memcpy(heap_buf.data() + sh, p, slen);
+                p += slen;
+                fn(base_idx + s, std::string_view(heap_buf));
+            }
+        }
+    }
+};
+
+bool read_legacy_block_arena(FileSeqReader& r, u32 entry_count, LegacyBlockArena& out) {
+    u64 data_sz = 0;
+    u32 nblocks = 0;
+    if (!r.read_pod(data_sz) || !r.read_pod(nblocks)) return false;
+    const u32 expected_blocks = entry_count ? ((entry_count + BlockNameArena::kBlockSize - 1u) >> BlockNameArena::kBlockShift) : 0u;
+    if (nblocks != expected_blocks) return false;
+    out.count = entry_count;
+    out.nblocks = nblocks;
+    out.data.resize(static_cast<size_t>(data_sz));
+    if (data_sz > 0 && !r.read_bytes(out.data.data(), static_cast<size_t>(data_sz))) return false;
+    if (nblocks > 0) {
+        out.block_off.resize(static_cast<size_t>(nblocks) + 1);
+        if (!r.read_bytes(out.block_off.data(), (static_cast<size_t>(nblocks) + 1) * sizeof(u64))) return false;
+        // Skip legacy Bloom256 bytes (rebuilt with Domain-Partitioned Bloom256!)
+        if (!r.skip_bytes(static_cast<size_t>(nblocks) * sizeof(Bloom256))) return false;
+    }
+    return true;
+}
+
+template <typename ExtGetter>
+void upgrade_legacy_arena_parallel(const LegacyBlockArena& legacy, ExtGetter&& get_ext,
+                                   BlockNameArena& out_arena, PinyinIndex* rebuild_pinyin) {
+    out_arena.clear();
+    if (rebuild_pinyin) rebuild_pinyin->clear();
+    if (legacy.count == 0) return;
+
+    auto& pool = ThreadPool::global();
+    const u32 total_blocks = legacy.nblocks;
+    const u32 nthreads = (total_blocks >= 512) ? std::min<u32>(pool.thread_count(), total_blocks / 256) : 1u;
+
+    if (nthreads <= 1) {
+        BlockNameArena::Builder bld;
+        bld.reserve(legacy.count);
+        for (u32 b = 0; b < total_blocks; ++b) {
+            legacy.for_each_in_block(b, [&](u32 idx, std::string_view nm) {
+                bld.append(nm, get_ext(idx));
+                if (rebuild_pinyin) {
+                    if (const u32 m = compute_pinyin_char_mask(nm); m != 0) rebuild_pinyin->append_sorted(idx, m);
+                }
+            });
+        }
+        bld.finish(out_arena);
+        out_arena.shrink_to_fit();
+        if (rebuild_pinyin) rebuild_pinyin->shrink_to_fit();
+        return;
+    }
+
+    struct PyChunk { std::vector<u32> ids, masks; };
+    std::vector<BlockNameArena::Builder> builders(nthreads);
+    std::vector<PyChunk> py_chunks(rebuild_pinyin ? nthreads : 0);
+
+    pool.parallel_for(nthreads, 1, [&](u32, size_t tb, size_t te) {
+        for (size_t t = tb; t < te; ++t) {
+            const u32 b0 = static_cast<u32>((static_cast<u64>(total_blocks) * t) / nthreads);
+            const u32 b1 = static_cast<u32>((static_cast<u64>(total_blocks) * (t + 1)) / nthreads);
+            if (b0 >= b1) continue;
+            auto& bld = builders[t];
+            bld.reserve((b1 - b0) << BlockNameArena::kBlockShift);
+            for (u32 b = b0; b < b1; ++b) {
+                legacy.for_each_in_block(b, [&](u32 idx, std::string_view nm) {
+                    bld.append(nm, get_ext(idx));
+                    if (rebuild_pinyin) {
+                        if (const u32 m = compute_pinyin_char_mask(nm); m != 0) {
+                            py_chunks[t].ids.push_back(idx);
+                            py_chunks[t].masks.push_back(m);
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    BlockNameArena::merge_builders(builders, out_arena);
+    out_arena.shrink_to_fit();
+    if (rebuild_pinyin) {
+        for (auto& pc : py_chunks) {
+            for (size_t k = 0; k < pc.ids.size(); ++k) rebuild_pinyin->append_sorted(pc.ids[k], pc.masks[k]);
+            std::vector<u32>().swap(pc.ids);
+            std::vector<u32>().swap(pc.masks);
+        }
+        rebuild_pinyin->shrink_to_fit();
+    }
+}
+
+bool skip_v2_pinyin(FileSeqReader& r) {
+    u32 cnt = 0, arena_sz = 0;
+    if (!r.read_pod(cnt) || !r.read_pod(arena_sz)) return false;
+    if (arena_sz > 0 && !r.skip_bytes(arena_sz)) return false;
+    if (cnt > 0 && !r.skip_bytes(static_cast<size_t>(cnt) * (sizeof(u32) + sizeof(u32) + sizeof(u16)))) return false;
+    return true;
+}
+
+bool load_v2_v3_migrated(HANDLE h, u64 file_size, const DbHeader& hdr, FileDatabase& db) {
+    const bool is_v2 = (hdr.version == DbPersistence::kVersionV2);
+    FileSeqReader r(h, file_size - sizeof(hdr));
+    bool ok = true;
+
+    std::vector<VolumeInfo> vols(hdr.vol_count);
+    for (u32 i = 0; i < hdr.vol_count && ok; ++i) {
+        u16 dl = 0;
+        u8 flags = 0;
+        ok = r.read_pod(vols[i].volume_id) &&
+             r.read_pod(dl) &&
+             r.read_str(vols[i].root_path) &&
+             r.read_str(vols[i].fs_name) &&
+             r.read_pod(vols[i].usn_journal_id) &&
+             r.read_pod(vols[i].next_usn) &&
+             r.read_pod(flags);
+        vols[i].drive_letter = static_cast<wchar_t>(dl);
+        vols[i].is_ntfs      = (flags & 1u) != 0;
+        vols[i].used_raw_mft = (flags & 2u) != 0;
+    }
+
+    std::vector<std::string> exts_vec(hdr.ext_count);
+    for (u32 i = 0; i < hdr.ext_count && ok; ++i) ok = r.read_str(exts_vec[i]);
+    if (!ok) return false;
+
+    ExtInterner new_exts;
+    new_exts.restore(std::move(exts_vec));
+
+    // --- 1. Load & upgrade DirTable ---
+    DirTable dirs;
+    {
+        LegacyBlockArena leg_dirs;
+        ok = read_legacy_block_arena(r, hdr.dir_count, leg_dirs);
+        if (ok) {
+            if (is_v2) ok = skip_v2_pinyin(r);
+            else ok = read_pinyin_index_v3(r, dirs.pinyin);
+        }
+        std::vector<u32> old_ct32;
+        std::unordered_map<u32, u64> old_ct_ov;
+        if (ok && hdr.dir_count > 0) {
+            constexpr size_t kLivePad = 4096;
+            dirs.parent_dir.reserve(hdr.dir_count + kLivePad);
+            dirs.mtime32.reserve(hdr.dir_count + kLivePad);
+            dirs.flags.reserve(hdr.dir_count + kLivePad);
+            dirs.parent_dir.resize(hdr.dir_count);
+            dirs.mtime32.resize(hdr.dir_count);
+            dirs.flags.resize(hdr.dir_count);
+            old_ct32.resize(hdr.dir_count);
+            ok = r.read_bytes(dirs.parent_dir.data(), hdr.dir_count * sizeof(u32)) &&
+                 r.read_bytes(dirs.mtime32.data(),    hdr.dir_count * sizeof(u32)) &&
+                 r.read_bytes(old_ct32.data(),        hdr.dir_count * sizeof(u32)) &&
+                 r.read_bytes(dirs.flags.data(),      hdr.dir_count * sizeof(u16));
+            if (ok && (hdr.flags & 2u)) {
+                dirs.frn32.reserve(hdr.dir_count + kLivePad);
+                dirs.frn32.resize(hdr.dir_count);
+                ok = r.read_bytes(dirs.frn32.data(),  hdr.dir_count * sizeof(u32));
+            }
+        }
+        if (ok) {
+            ok = r.read_overflow_map(dirs.mtime_overflow) &&
+                 r.read_overflow_map(old_ct_ov) &&
+                 r.read_overflow_map(dirs.frn_overflow);
+        }
+        if (!ok) return false;
+
+        upgrade_legacy_arena_parallel(leg_dirs, NoExtLookup{}, dirs.base_names, is_v2 ? &dirs.pinyin : nullptr);
+        std::vector<u8>().swap(leg_dirs.data);
+        std::vector<u64>().swap(leg_dirs.block_off);
+
+        dirs.ctime.build_from_getters(
+            hdr.dir_count,
+            [&](u32 i) noexcept { return old_ct32[i]; },
+            [&](u32 i) noexcept {
+                auto it = old_ct_ov.find(i);
+                return it != old_ct_ov.end() ? it->second : 0ULL;
+            },
+            dirs.mtime32.data());
+    }
+
+    // --- 2. Load & upgrade FileTable ---
+    FileTable files;
+    {
+        LegacyBlockArena leg_files;
+        ok = read_legacy_block_arena(r, hdr.file_count, leg_files);
+        if (ok) {
+            if (is_v2) ok = skip_v2_pinyin(r);
+            else ok = read_pinyin_index_v3(r, files.pinyin);
+        }
+        const u32 nf = hdr.file_count;
+        std::vector<u32> old_pdir(nf), old_sz32(nf), old_ct32(nf);
+        std::vector<u16> old_ext(nf), old_fl(nf);
+        std::unordered_map<u32, u64> old_sz_ov, old_ct_ov;
+
+        if (ok && nf > 0) {
+            constexpr size_t kLivePad = 8192;
+            files.mtime32.reserve(nf + kLivePad);
+            files.mtime32.resize(nf);
+            ok = r.read_bytes(old_pdir.data(),      nf * sizeof(u32)) &&
+                 r.read_bytes(old_ext.data(),       nf * sizeof(u16)) &&
+                 r.read_bytes(old_sz32.data(),      nf * sizeof(u32)) &&
+                 r.read_bytes(files.mtime32.data(), nf * sizeof(u32)) &&
+                 r.read_bytes(old_ct32.data(),      nf * sizeof(u32)) &&
+                 r.read_bytes(old_fl.data(),        nf * sizeof(u16));
+            if (ok && (hdr.flags & 4u)) {
+                files.frn32.reserve(nf + kLivePad);
+                files.frn32.resize(nf);
+                ok = r.read_bytes(files.frn32.data(), nf * sizeof(u32));
+            }
+        }
+        if (ok) {
+            ok = r.read_overflow_map(old_sz_ov) &&
+                 r.read_overflow_map(files.mtime_overflow) &&
+                 r.read_overflow_map(old_ct_ov) &&
+                 r.read_overflow_map(files.frn_overflow);
+        }
+        if (!ok) return false;
+
+        // Frequency-sort extensions so top 254 fit in u8 ext_id8!
+        std::vector<u32> ext_counts(new_exts.count(), 0u);
+        for (u32 i = 0; i < nf; ++i) {
+            const u16 e = old_ext[i];
+            if (e < ext_counts.size()) ++ext_counts[e];
+        }
+        const std::vector<u16> ext_remap = FileDatabase::reorder_exts_by_frequency(new_exts, ext_counts);
+        std::vector<u32>().swap(ext_counts);
+
+        // Upgrade FileTable BlockNameArena (ext stripping + chop-nibble + partitioned Bloom256!)
+        upgrade_legacy_arena_parallel(
+            leg_files,
+            [&](u32 idx) noexcept -> std::string_view {
+                return new_exts.name(ext_remap[old_ext[idx]]);
+            },
+            files.base_names,
+            is_v2 ? &files.pinyin : nullptr);
+        std::vector<u8>().swap(leg_files.data);
+        std::vector<u64>().swap(leg_files.block_off);
+
+        // Pack parent_and_flags (u32)
+        const bool need_parent_hi = (hdr.dir_count >= kFileParentInvalid24);
+        files.parent_and_flags.reserve(static_cast<size_t>(nf) + 8192);
+        files.parent_and_flags.resize(nf);
+        if (need_parent_hi) {
+            files.parent_dir_hi.reserve(static_cast<size_t>(nf) + 8192);
+            files.parent_dir_hi.resize(nf);
+        }
+        for (u32 i = 0; i < nf; ++i) {
+            const u32 p = old_pdir[i];
+            files.parent_and_flags[i] = pack_file_pf(p, unpack_entry_alive(old_fl[i]), unpack_entry_attrs(old_fl[i]));
+            if (need_parent_hi) files.parent_dir_hi[i] = (p == kInvalidId) ? 0xFFu : static_cast<u8>(p >> 24);
+        }
+        std::vector<u32>().swap(old_pdir);
+        std::vector<u16>().swap(old_fl);
+
+        // Pack CompactExtColumn
+        files.exts.build_from_getter(nf, [&](u32 i) noexcept { return ext_remap[old_ext[i]]; }, 8192);
+        std::vector<u16>().swap(old_ext);
+
+        // Pack CompactSizeColumn
+        files.sizes.build_from_getter(
+            nf,
+            [&](u32 i) noexcept -> u64 {
+                const u32 v = old_sz32[i];
+                if (v != kCompactOverflow32) return static_cast<u64>(v);
+                auto it = old_sz_ov.find(i);
+                return it != old_sz_ov.end() ? it->second : 0ULL;
+            },
+            8192);
+        std::vector<u32>().swap(old_sz32);
+        old_sz_ov.clear();
+
+        // Pack CompactCtimeColumn
+        files.ctime.build_from_getters(
+            nf,
+            [&](u32 i) noexcept { return old_ct32[i]; },
+            [&](u32 i) noexcept {
+                auto it = old_ct_ov.find(i);
+                return it != old_ct_ov.end() ? it->second : 0ULL;
+            },
+            files.mtime32.data());
+    }
+
+    u32 live_d = 0, live_f = 0;
+    for (u32 i = 0; i < hdr.dir_count; ++i) {
+        if (dirs.is_alive(i)) ++live_d;
+        else dirs.dead_base_ids.push_back(i);
+    }
+    for (u32 i = 0; i < hdr.file_count; ++i) {
+        if (files.is_alive(i)) ++live_f;
+        else files.dead_base_ids.push_back(i);
+    }
+
+    std::unique_lock<std::shared_mutex> lk(db.mutex());
+    db.volumes_mut() = std::move(vols);
+    db.exts_mut()    = std::move(new_exts);
+    db.dirs_mut()    = std::move(dirs);
+    db.files_mut()   = std::move(files);
+    db.finalize_after_load(live_d, live_f, (hdr.flags & 1u) != 0);
+    return true;
+}
+
+// Legacy v1 migration loader -> builds compact v4 tables cleanly!
 bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
     init_pinyin_table();
 
@@ -375,16 +788,14 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
         for (u32 i = 0; i < hdr.ext_count && ok; ++i) ok = r.read_str(exts[i]);
     }
 
-    // Helper: decode v1 front-coded stream into sorted BlockNameArena (prefix) + delta tail (any unsorted tail!)
     auto decode_v1_names = [&](u32 n, BlockNameArena& base_out, StringArena& delta_out,
                                std::vector<u32>& delta_off, std::vector<u16>& delta_len,
-                               PinyinIndex& py_out, bool& fully_sorted) -> bool {
+                               PinyinIndex& py_out) -> bool {
         base_out.clear();
         delta_out.clear();
         delta_off.clear();
         delta_len.clear();
         py_out.clear();
-        fully_sorted = true;
         if (n == 0) return true;
 
         BlockNameArena::Builder bld;
@@ -407,11 +818,8 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
             }
 
             if (!in_tail && i > 0 && compare_nocase_ascii(prev, cur) > 0) {
-                // First out-of-order entry -> split here into sorted Base + tiny Delta Tail!
                 in_tail = true;
-                fully_sorted = false;
             }
-
             if (!in_tail) {
                 bld.append(cur);
             } else {
@@ -431,28 +839,24 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
 
     DirTable dirs;
     FileTable files;
-    bool dirs_sorted = true, files_sorted = true;
     u32 live_d = 0, live_f = 0;
 
     if (ok) {
         ok = decode_v1_names(hdr.dir_count, dirs.base_names, dirs.delta_names,
-                             dirs.delta_name_off, dirs.delta_name_len, dirs.pinyin, dirs_sorted);
+                             dirs.delta_name_off, dirs.delta_name_len, dirs.pinyin);
         if (ok && hdr.dir_count > 0) {
             const u32 nd = hdr.dir_count;
             dirs.parent_dir.reserve(nd + 4096);
             dirs.mtime32.reserve(nd + 4096);
-            dirs.ctime32.reserve(nd + 4096);
             dirs.flags.reserve(nd + 4096);
             if (keep_frns) dirs.frn32.reserve(nd + 4096);
             dirs.parent_dir.resize(nd);
             dirs.mtime32.resize(nd);
-            dirs.ctime32.resize(nd);
             dirs.flags.resize(nd);
             if (keep_frns) dirs.frn32.resize(nd);
 
             ok = r.read_bytes(dirs.parent_dir.data(), nd * sizeof(u32));
             if (ok) {
-                // Stream-pack u64 columns directly from mmap view (ZERO 224 MB temp allocations!)
                 if (r.remaining() < static_cast<size_t>(nd) * (8 + 8 + 4 + 8 + 1)) ok = false;
                 else {
                     const u64* mt_ptr = reinterpret_cast<const u64*>(r.cur()); r.advance(nd * sizeof(u64));
@@ -471,15 +875,14 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
                         const u32 mt = pack_filetime32(mt_ptr[i]);
                         dirs.mtime32[i] = mt;
                         if (mt == kCompactOverflow32) dirs.mtime_overflow[i] = mt_ptr[i];
-                        const u32 ct = pack_filetime32(ct_ptr[i]);
-                        dirs.ctime32[i] = ct;
-                        if (ct == kCompactOverflow32) dirs.ctime_overflow[i] = ct_ptr[i];
                         if (keep_frns) {
                             const u64 f = fr_ptr[i];
                             if (f < kCompactOverflow32) dirs.frn32[i] = static_cast<u32>(f);
                             else { dirs.frn32[i] = kCompactOverflow32; dirs.frn_overflow[i] = f; }
                         }
                     }
+                    dirs.ctime.build_from_u64(bc, ct_ptr, dirs.mtime32.data());
+                    for (u32 i = bc; i < nd; ++i) dirs.ctime.push_delta(i, ct_ptr[i]);
                 }
             }
         }
@@ -487,26 +890,13 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
 
     if (ok) {
         ok = decode_v1_names(hdr.file_count, files.base_names, files.delta_names,
-                             files.delta_name_off, files.delta_name_len, files.pinyin, files_sorted);
+                             files.delta_name_off, files.delta_name_len, files.pinyin);
         if (ok && hdr.file_count > 0) {
             const u32 nf = hdr.file_count;
-            files.parent_dir.reserve(nf + 8192);
-            files.ext_id.reserve(nf + 8192);
-            files.size32.reserve(nf + 8192);
-            files.mtime32.reserve(nf + 8192);
-            files.ctime32.reserve(nf + 8192);
-            files.flags.reserve(nf + 8192);
-            if (keep_frns) files.frn32.reserve(nf + 8192);
-            files.parent_dir.resize(nf);
-            files.ext_id.resize(nf);
-            files.size32.resize(nf);
-            files.mtime32.resize(nf);
-            files.ctime32.resize(nf);
-            files.flags.resize(nf);
-            if (keep_frns) files.frn32.resize(nf);
-
-            ok = r.read_bytes(files.parent_dir.data(), nf * sizeof(u32)) &&
-                 r.read_bytes(files.ext_id.data(),     nf * sizeof(u16));
+            std::vector<u32> tmp_pdir(nf);
+            std::vector<u16> tmp_ext(nf);
+            ok = r.read_bytes(tmp_pdir.data(), nf * sizeof(u32)) &&
+                 r.read_bytes(tmp_ext.data(),  nf * sizeof(u16));
             if (ok) {
                 if (r.remaining() < static_cast<size_t>(nf) * (8 + 8 + 8 + 4 + 8 + 1)) ok = false;
                 else {
@@ -517,29 +907,42 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
                     const u64* fr_ptr = reinterpret_cast<const u64*>(r.cur()); r.advance(nf * sizeof(u64));
                     const u8*  al_ptr = r.cur();                               r.advance(nf * sizeof(u8));
 
+                    const bool need_parent_hi = (hdr.dir_count >= kFileParentInvalid24);
+                    files.parent_and_flags.reserve(nf + 8192);
+                    files.mtime32.reserve(nf + 8192);
+                    files.parent_and_flags.resize(nf);
+                    files.mtime32.resize(nf);
+                    if (need_parent_hi) {
+                        files.parent_dir_hi.reserve(nf + 8192);
+                        files.parent_dir_hi.resize(nf);
+                    }
+                    if (keep_frns) {
+                        files.frn32.reserve(nf + 8192);
+                        files.frn32.resize(nf);
+                    }
+
                     const u32 bc = files.base_count();
                     for (u32 i = 0; i < nf; ++i) {
                         const bool al = (al_ptr[i] != 0);
                         if (al) ++live_f;
                         else if (i < bc) files.dead_base_ids.push_back(i);
 
-                        files.flags[i] = pack_entry_flags(al, unpack_vol(av_ptr[i]), unpack_attrs(av_ptr[i]));
-                        const u64 sz = sz_ptr[i];
-                        if (sz < kCompactOverflow32) files.size32[i] = static_cast<u32>(sz);
-                        else { files.size32[i] = kCompactOverflow32; files.size_overflow[i] = sz; }
-
+                        files.parent_and_flags[i] = pack_file_pf(tmp_pdir[i], al, unpack_attrs(av_ptr[i]));
+                        if (need_parent_hi) files.parent_dir_hi[i] = (tmp_pdir[i] == kInvalidId) ? 0xFFu : static_cast<u8>(tmp_pdir[i] >> 24);
                         const u32 mt = pack_filetime32(mt_ptr[i]);
                         files.mtime32[i] = mt;
                         if (mt == kCompactOverflow32) files.mtime_overflow[i] = mt_ptr[i];
-                        const u32 ct = pack_filetime32(ct_ptr[i]);
-                        files.ctime32[i] = ct;
-                        if (ct == kCompactOverflow32) files.ctime_overflow[i] = ct_ptr[i];
                         if (keep_frns) {
                             const u64 f = fr_ptr[i];
                             if (f < kCompactOverflow32) files.frn32[i] = static_cast<u32>(f);
                             else { files.frn32[i] = kCompactOverflow32; files.frn_overflow[i] = f; }
                         }
                     }
+                    files.exts.build_from_getter(nf, [&](u32 i) noexcept { return tmp_ext[i]; }, 8192);
+                    files.sizes.build_from_getter(bc, [&](u32 i) noexcept { return sz_ptr[i]; }, 8192);
+                    for (u32 i = bc; i < nf; ++i) files.sizes.push_delta(i, sz_ptr[i]);
+                    files.ctime.build_from_u64(bc, ct_ptr, files.mtime32.data());
+                    for (u32 i = bc; i < nf; ++i) files.ctime.push_delta(i, ct_ptr[i]);
                 }
             }
         }
@@ -555,14 +958,11 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
         db.exts_mut().restore(std::move(exts));
         db.dirs_mut()  = std::move(dirs);
         db.files_mut() = std::move(files);
-        // Base prefix is GUARANTEED sorted because decode_v1_names split at the first out-of-order entry!
         db.finalize_after_load(live_d, live_f, true);
     }
 
-    // If the v1 delta tail is very large (e.g. completely unsorted v1 file), compact once cleanly!
-    if (db.files().delta_count() > 8192 || db.dirs().delta_count() > 4096) {
-        db.compact();
-    }
+    // Compact to frequency-sort extensions and strip `.ext` cleanly into full v4 format!
+    db.compact();
     return true;
 }
 
@@ -586,7 +986,6 @@ std::wstring DbPersistence::default_db_path() {
 }
 
 bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
-    // Always compact any pending live delta/renames/deletes before saving so the snapshot is 100% sorted & zero-overhead!
     if (db.needs_compaction()) {
         db.compact();
     }
@@ -603,6 +1002,7 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
     const auto& vols  = db.volumes();
     const auto& exts  = db.exts().all();
 
+    const bool has_parent_hi = !files.parent_dir_hi.empty();
     DbHeader hdr{};
     hdr.magic      = kMagic;
     hdr.version    = kVersion;
@@ -612,7 +1012,8 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
     hdr.file_count = files.size();
     hdr.flags      = (db.is_base_sorted() ? 1u : 0u) |
                      (dirs.has_frn()      ? 2u : 0u) |
-                     (files.has_frn()     ? 4u : 0u);
+                     (files.has_frn()     ? 4u : 0u) |
+                     (has_parent_hi       ? 8u : 0u);
 
     bool ok = false;
     {
@@ -635,39 +1036,38 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
             w.write_str(e);
         }
 
-        // DirTable (zero-decode direct write)
-        write_block_arena(w, dirs.base_names);
+        // DirTable (v4 zero-decode direct write)
+        write_block_arena_v4(w, dirs.base_names);
         write_pinyin_index_v3(w, dirs.pinyin);
         if (hdr.dir_count > 0) {
             w.write_bytes(dirs.parent_dir.data(), hdr.dir_count * sizeof(u32));
             w.write_bytes(dirs.mtime32.data(),    hdr.dir_count * sizeof(u32));
-            w.write_bytes(dirs.ctime32.data(),    hdr.dir_count * sizeof(u32));
             w.write_bytes(dirs.flags.data(),      hdr.dir_count * sizeof(u16));
             if (dirs.has_frn()) {
                 w.write_bytes(dirs.frn32.data(),  hdr.dir_count * sizeof(u32));
             }
         }
+        write_compact_ctime(w, dirs.ctime);
         w.write_overflow_map(dirs.mtime_overflow);
-        w.write_overflow_map(dirs.ctime_overflow);
         w.write_overflow_map(dirs.frn_overflow);
 
-        // FileTable (zero-decode direct write)
-        write_block_arena(w, files.base_names);
+        // FileTable (v4 zero-decode direct write)
+        write_block_arena_v4(w, files.base_names);
         write_pinyin_index_v3(w, files.pinyin);
         if (hdr.file_count > 0) {
-            w.write_bytes(files.parent_dir.data(), hdr.file_count * sizeof(u32));
-            w.write_bytes(files.ext_id.data(),     hdr.file_count * sizeof(u16));
-            w.write_bytes(files.size32.data(),     hdr.file_count * sizeof(u32));
-            w.write_bytes(files.mtime32.data(),    hdr.file_count * sizeof(u32));
-            w.write_bytes(files.ctime32.data(),    hdr.file_count * sizeof(u32));
-            w.write_bytes(files.flags.data(),      hdr.file_count * sizeof(u16));
+            w.write_bytes(files.parent_and_flags.data(), hdr.file_count * sizeof(u32));
+            if (has_parent_hi) {
+                w.write_bytes(files.parent_dir_hi.data(), hdr.file_count * sizeof(u8));
+            }
+            w.write_bytes(files.mtime32.data(), hdr.file_count * sizeof(u32));
             if (files.has_frn()) {
-                w.write_bytes(files.frn32.data(),  hdr.file_count * sizeof(u32));
+                w.write_bytes(files.frn32.data(), hdr.file_count * sizeof(u32));
             }
         }
-        w.write_overflow_map(files.size_overflow);
+        write_compact_ext(w, files.exts, hdr.file_count);
+        write_compact_size(w, files.sizes, hdr.file_count);
+        write_compact_ctime(w, files.ctime);
         w.write_overflow_map(files.mtime_overflow);
-        w.write_overflow_map(files.ctime_overflow);
         w.write_overflow_map(files.frn_overflow);
 
         ok = w.flush() && w.ok();
@@ -697,7 +1097,6 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
         return false;
     }
 
-    // Peek header first to dispatch v3 (zero-decode), v2 (instant CJK-only upgrade), or v1 (migration)
     DbHeader hdr{};
     DWORD got = 0;
     if (!ReadFile(h, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr) || hdr.magic != kMagic) {
@@ -712,13 +1111,19 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
         return ok;
     }
 
-    const bool is_v2 = (hdr.version == kVersionV2);
-    if (hdr.version != kVersion && !is_v2) {
+    if (hdr.version == kVersionV2 || hdr.version == kVersionV3) {
+        const bool ok = load_v2_v3_migrated(h, static_cast<u64>(fsz.QuadPart), hdr, db);
+        CloseHandle(h);
+        if (ok && out_migrated) *out_migrated = true;
+        return ok;
+    }
+
+    if (hdr.version != kVersion) {
         CloseHandle(h);
         return false;
     }
 
-    // Fast v3/v2 direct bulk load (ZERO front-coding decode, ZERO Bloom build!)
+    // Ultra-fast v4 direct zero-decode bulk load!
     FileSeqReader r(h, static_cast<u64>(fsz.QuadPart) - sizeof(hdr));
     bool ok = true;
 
@@ -739,86 +1144,71 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
     }
 
     std::vector<std::string> exts(hdr.ext_count);
-    for (u32 i = 0; i < hdr.ext_count && ok; ++i) {
-        ok = r.read_str(exts[i]);
-    }
+    for (u32 i = 0; i < hdr.ext_count && ok; ++i) ok = r.read_str(exts[i]);
 
     DirTable dirs;
     if (ok) {
-        ok = read_block_arena(r, hdr.dir_count, dirs.base_names) &&
-             (is_v2 ? read_pinyin_index_v2_upgrade(r, dirs.base_names, dirs.pinyin)
-                    : read_pinyin_index_v3(r, dirs.pinyin));
+        ok = read_block_arena_v4(r, hdr.dir_count, dirs.base_names) &&
+             read_pinyin_index_v3(r, dirs.pinyin);
         if (ok && hdr.dir_count > 0) {
             constexpr size_t kLivePad = 4096;
             dirs.parent_dir.reserve(hdr.dir_count + kLivePad);
             dirs.mtime32.reserve(hdr.dir_count + kLivePad);
-            dirs.ctime32.reserve(hdr.dir_count + kLivePad);
             dirs.flags.reserve(hdr.dir_count + kLivePad);
             dirs.parent_dir.resize(hdr.dir_count);
             dirs.mtime32.resize(hdr.dir_count);
-            dirs.ctime32.resize(hdr.dir_count);
             dirs.flags.resize(hdr.dir_count);
             ok = r.read_bytes(dirs.parent_dir.data(), hdr.dir_count * sizeof(u32)) &&
                  r.read_bytes(dirs.mtime32.data(),    hdr.dir_count * sizeof(u32)) &&
-                 r.read_bytes(dirs.ctime32.data(),    hdr.dir_count * sizeof(u32)) &&
                  r.read_bytes(dirs.flags.data(),      hdr.dir_count * sizeof(u16));
             if (ok && (hdr.flags & 2u)) {
                 dirs.frn32.reserve(hdr.dir_count + kLivePad);
                 dirs.frn32.resize(hdr.dir_count);
-                ok = r.read_bytes(dirs.frn32.data(),  hdr.dir_count * sizeof(u32));
+                ok = r.read_bytes(dirs.frn32.data(), hdr.dir_count * sizeof(u32));
             }
         }
         if (ok) {
-            ok = r.read_overflow_map(dirs.mtime_overflow) &&
-                 r.read_overflow_map(dirs.ctime_overflow) &&
+            ok = read_compact_ctime(r, hdr.dir_count, dirs.ctime) &&
+                 r.read_overflow_map(dirs.mtime_overflow) &&
                  r.read_overflow_map(dirs.frn_overflow);
         }
     }
 
     FileTable files;
     if (ok) {
-        ok = read_block_arena(r, hdr.file_count, files.base_names) &&
-             (is_v2 ? read_pinyin_index_v2_upgrade(r, files.base_names, files.pinyin)
-                    : read_pinyin_index_v3(r, files.pinyin));
+        ok = read_block_arena_v4(r, hdr.file_count, files.base_names) &&
+             read_pinyin_index_v3(r, files.pinyin);
+        constexpr size_t kLivePad = 8192;
         if (ok && hdr.file_count > 0) {
-            constexpr size_t kLivePad = 8192;
-            files.parent_dir.reserve(hdr.file_count + kLivePad);
-            files.ext_id.reserve(hdr.file_count + kLivePad);
-            files.size32.reserve(hdr.file_count + kLivePad);
+            files.parent_and_flags.reserve(hdr.file_count + kLivePad);
             files.mtime32.reserve(hdr.file_count + kLivePad);
-            files.ctime32.reserve(hdr.file_count + kLivePad);
-            files.flags.reserve(hdr.file_count + kLivePad);
-            files.parent_dir.resize(hdr.file_count);
-            files.ext_id.resize(hdr.file_count);
-            files.size32.resize(hdr.file_count);
+            files.parent_and_flags.resize(hdr.file_count);
             files.mtime32.resize(hdr.file_count);
-            files.ctime32.resize(hdr.file_count);
-            files.flags.resize(hdr.file_count);
-            ok = r.read_bytes(files.parent_dir.data(), hdr.file_count * sizeof(u32)) &&
-                 r.read_bytes(files.ext_id.data(),     hdr.file_count * sizeof(u16)) &&
-                 r.read_bytes(files.size32.data(),     hdr.file_count * sizeof(u32)) &&
-                 r.read_bytes(files.mtime32.data(),    hdr.file_count * sizeof(u32)) &&
-                 r.read_bytes(files.ctime32.data(),    hdr.file_count * sizeof(u32)) &&
-                 r.read_bytes(files.flags.data(),      hdr.file_count * sizeof(u16));
+            ok = r.read_bytes(files.parent_and_flags.data(), hdr.file_count * sizeof(u32));
+            if (ok && (hdr.flags & 8u)) {
+                files.parent_dir_hi.reserve(hdr.file_count + kLivePad);
+                files.parent_dir_hi.resize(hdr.file_count);
+                ok = r.read_bytes(files.parent_dir_hi.data(), hdr.file_count * sizeof(u8));
+            }
+            if (ok) ok = r.read_bytes(files.mtime32.data(), hdr.file_count * sizeof(u32));
             if (ok && (hdr.flags & 4u)) {
                 files.frn32.reserve(hdr.file_count + kLivePad);
                 files.frn32.resize(hdr.file_count);
-                ok = r.read_bytes(files.frn32.data(),  hdr.file_count * sizeof(u32));
+                ok = r.read_bytes(files.frn32.data(), hdr.file_count * sizeof(u32));
             }
         }
         if (ok) {
-            ok = r.read_overflow_map(files.size_overflow) &&
+            ok = read_compact_ext(r, hdr.file_count, files.exts, kLivePad) &&
+                 read_compact_size(r, hdr.file_count, files.sizes, kLivePad) &&
+                 read_compact_ctime(r, hdr.file_count, files.ctime) &&
                  r.read_overflow_map(files.mtime_overflow) &&
-                 r.read_overflow_map(files.ctime_overflow) &&
                  r.read_overflow_map(files.frn_overflow);
         }
     }
 
     CloseHandle(h);
     if (!ok) return false;
-    if (is_v2 && out_migrated) *out_migrated = true;
 
-    // Count live entries & collect any dead base IDs (v2 compacted snapshots have 0 dead entries!)
     u32 live_d = 0, live_f = 0;
     for (u32 i = 0; i < hdr.dir_count; ++i) {
         if (dirs.is_alive(i)) ++live_d;

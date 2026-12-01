@@ -99,6 +99,8 @@ struct CompiledClause {
     bool allow_dirs  = true;
     bool allow_files = true;
     bool has_ext_filter = false;
+    u8   single_ext8 = CompactExtColumn::kRareSentinel; // < 255 if exactly 1 fast ext_id allowed
+    bool rare_ext_only = false;                         // true if only ext_ids >= 255 allowed
     std::vector<u8> ext_mask; // indexed by ext_id (0..ext_count)
 
     // Pre-computed L1/L2-cache dir bitsets
@@ -243,8 +245,9 @@ CompiledClause compile_clause(const FileDatabase& db, const AndClause& clause,
                 }
                 const auto& files = db.files();
                 for (u32 i = 0; i < files.size(); ++i) {
-                    if (files.is_alive(i) && files.parent_dir[i] < num_dirs) {
-                        cc.non_empty_dirs.set(files.parent_dir[i]);
+                    if (files.is_alive(i)) {
+                        const u32 pd = files.get_parent_dir(i);
+                        if (pd < num_dirs) cc.non_empty_dirs.set(pd);
                     }
                 }
             }
@@ -303,41 +306,115 @@ CompiledClause compile_clause(const FileDatabase& db, const AndClause& clause,
                 cc.needs_name = true;
             }
 
-            auto& pool = ThreadPool::global();
-            const u32 nthreads = pool.thread_count();
-            std::vector<std::vector<u32>> allow_hits(nthreads);
-            std::vector<std::vector<u32>> tail_hits(nthreads);
+            // Drive-letter prefix optimization: ':' is illegal in Windows filenames, so "<drive>:\"
+            // can ONLY match directories on volumes whose root_path starts with "<drive>:"!
+            // Skips 65%-85% of directories in 1 integer check with ZERO path reconstruction!
+            bool vol_filter = false;
+            bool vol_ok[128] = {};
+            if (pat.size() >= 3 && pat[1] == ':' && pat[2] == '\\' &&
+                ((pat[0] >= 'a' && pat[0] <= 'z') || (pat[0] >= 'A' && pat[0] <= 'Z'))) {
+                vol_filter = true;
+                const char drv_lo = ascii_lower(pat[0]);
+                for (const auto& v : db.volumes()) {
+                    if (v.volume_id < 128 && v.root_path.size() >= 2 &&
+                        ascii_lower(v.root_path[0]) == drv_lo && v.root_path[1] == ':') {
+                        vol_ok[v.volume_id] = true;
+                    }
+                }
+            }
 
-            pool.parallel_for(num_dirs, 4096, [&](u32 tid, size_t b, size_t e) {
-                auto& la = allow_hits[tid];
-                auto& lt = tail_hits[tid];
+            // Lock-free parallel ancestor propagation:
+            // state: 0=unknown, 1=not_allowed, 2=allowed (propagates O(1) to all descendants!), 3=tail_only
+            std::unique_ptr<std::atomic<u8>[]> dir_state(new std::atomic<u8>[num_dirs]);
+            for (u32 i = 0; i < num_dirs; ++i) dir_state[i].store(0, std::memory_order_relaxed);
+
+            auto& pool = ThreadPool::global();
+            const auto& dirs = db.dirs();
+
+            pool.parallel_for(num_dirs, 4096, [&](u32, size_t b, size_t e) {
                 std::string pbuf;
                 pbuf.reserve(256);
-                const auto& dirs = db.dirs();
-                for (size_t d = b; d < e; ++d) {
-                    if ((d & 4095u) == 0 && is_cancelled()) return;
-                    if (!dirs.is_alive(static_cast<u32>(d))) continue;
-                    db.get_dir_path(static_cast<u32>(d), pbuf);
-                    if (trailing_slash) pbuf.push_back('\\');
-                    const bool hit = t.case_sensitive
-                        ? contains_case_simd(pbuf, pat)
-                        : contains_nocase_simd(pbuf, pat);
-                    if (hit) {
-                        la.push_back(static_cast<u32>(d));
-                    } else if (df.mode == DirFilterMode::SplitSlash) {
-                        const bool tail_ok = df.dir_suffix.empty() ||
-                            (t.case_sensitive ? ends_with_case(pbuf, df.dir_suffix)
-                                              : ends_with_nocase(pbuf, df.dir_suffix));
-                        if (tail_ok) lt.push_back(static_cast<u32>(d));
+                char seg_buf[1024];
+                u32 chain[128];
+
+                for (size_t di = b; di < e; ++di) {
+                    if ((di & 4095u) == 0 && is_cancelled()) return;
+                    const u32 d = static_cast<u32>(di);
+                    if (dir_state[d].load(std::memory_order_relaxed) != 0) continue;
+                    if (!dirs.is_alive(d)) {
+                        dir_state[d].store(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (vol_filter && !vol_ok[dirs.vol_id(d)]) {
+                        dir_state[d].store(1, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    // Walk up parent chain until root or already-classified ancestor!
+                    u32 depth = 0;
+                    u32 cur = d;
+                    u8 anc_state = 0;
+                    u32 known_anc = kInvalidId;
+                    while (cur != kInvalidId && cur < num_dirs && depth < 128) {
+                        const u8 st = dir_state[cur].load(std::memory_order_relaxed);
+                        if (st != 0) {
+                            anc_state = st;
+                            known_anc = cur;
+                            break;
+                        }
+                        chain[depth++] = cur;
+                        cur = dirs.parent_dir[cur];
+                    }
+
+                    // Fast path: ancestor already matched -> ALL descendants automatically match (0 string ops!)
+                    if (anc_state == 2) {
+                        for (u32 k = 0; k < depth; ++k) {
+                            dir_state[chain[k]].store(2, std::memory_order_relaxed);
+                        }
+                        continue;
+                    }
+
+                    // Build path incrementally top-down from known_anc (or root) and stop as soon as any ancestor matches!
+                    pbuf.clear();
+                    if (known_anc != kInvalidId) {
+                        db.get_dir_path(known_anc, pbuf);
+                    }
+                    for (u32 k = depth; k-- > 0;) {
+                        const u32 node = chain[k];
+                        if (!pbuf.empty()) pbuf.push_back('\\');
+                        const auto seg = dirs.get_name_buf(node, seg_buf, sizeof(seg_buf));
+                        pbuf.append(seg.data(), seg.size());
+
+                        if (trailing_slash) pbuf.push_back('\\');
+                        const bool hit = t.case_sensitive
+                            ? contains_case_simd(pbuf, pat)
+                            : contains_nocase_simd(pbuf, pat);
+                        if (trailing_slash) pbuf.pop_back();
+
+                        if (hit) {
+                            // Propagate match to node AND all remaining descendants in chain[]!
+                            for (u32 rem = 0; rem <= k; ++rem) {
+                                dir_state[chain[rem]].store(2, std::memory_order_relaxed);
+                            }
+                            break;
+                        }
+                        u8 st_val = 1;
+                        if (df.mode == DirFilterMode::SplitSlash) {
+                            const bool tail_ok = df.dir_suffix.empty() ||
+                                (t.case_sensitive ? ends_with_case(pbuf, df.dir_suffix)
+                                                  : ends_with_nocase(pbuf, df.dir_suffix));
+                            if (tail_ok) st_val = 3;
+                        }
+                        dir_state[node].store(st_val, std::memory_order_relaxed);
                     }
                 }
             });
-            for (const auto& h : allow_hits) {
-                for (u32 d : h) df.allowed_dirs.set(d);
-            }
-            if (df.mode == DirFilterMode::SplitSlash) {
-                for (const auto& h : tail_hits) {
-                    for (u32 d : h) df.tail_dirs.set(d);
+
+            if (!is_cancelled()) {
+                for (u32 d = 0; d < num_dirs; ++d) {
+                    const u8 st = dir_state[d].load(std::memory_order_relaxed);
+                    if (st == 2) df.allowed_dirs.set(d);
+                    else if (st == 3 && df.mode == DirFilterMode::SplitSlash) df.tail_dirs.set(d);
                 }
             }
             cc.dir_filters.push_back(std::move(df));
@@ -382,6 +459,22 @@ CompiledClause compile_clause(const FileDatabase& db, const AndClause& clause,
         }
     }
 
+    if (cc.has_ext_filter) {
+        u32 cnt_fast = 0;
+        u32 cnt_rare = 0;
+        u8  only_e8  = CompactExtColumn::kRareSentinel;
+        const size_t lim_fast = std::min<size_t>(cc.ext_mask.size(), CompactExtColumn::kRareSentinel);
+        for (size_t i = 0; i < lim_fast; ++i) {
+            if (cc.ext_mask[i]) { ++cnt_fast; only_e8 = static_cast<u8>(i); }
+        }
+        for (size_t i = lim_fast; i < cc.ext_mask.size(); ++i) {
+            if (cc.ext_mask[i]) ++cnt_rare;
+        }
+        if (cnt_fast == 1 && cnt_rare == 0) cc.single_ext8 = only_e8;
+        else if (cnt_fast == 0 && cnt_rare > 0) cc.rare_ext_only = true;
+        else if (cnt_fast == 0 && cnt_rare == 0) cc.allow_files = false;
+    }
+
     if (cc.primary_pinyin) {
         cc.primary_pinyin_filter = build_fuzzy_char_filter(cc.primary_pinyin->text_lower, cc.fuzzy_pinyin);
     }
@@ -401,7 +494,10 @@ inline bool eval_meta_on_entry(const FileDatabase& db, EntryRef ref, const Compi
         if (!cc.allow_files) return false;
         if (cc.has_empty_dir_filter && !cc.empty_dir_negated) return false;
         if (cc.has_ext_filter) {
-            const u16 eid = db.files().ext_id[ref.index()];
+            const u8 e8 = db.files().exts.ext_id8[ref.index()];
+            const u16 eid = (e8 != CompactExtColumn::kRareSentinel)
+                ? static_cast<u16>(e8)
+                : db.files().get_ext_id(ref.index());
             if (eid >= cc.ext_mask.size() || !cc.ext_mask[eid]) return false;
         }
     }
@@ -495,7 +591,7 @@ inline bool eval_name_on_entry(const FileDatabase& db, EntryRef ref, std::string
                                std::string& scratch_path) {
     // Finish SplitSlash / PathOrName dir_filters that depend on `name` for files
     if (!ref.is_dir()) {
-        const u32 pdir = db.files().parent_dir[ref.index()];
+        const u32 pdir = db.files().get_parent_dir(ref.index());
         for (const auto& df : cc.dir_filters) {
             if (df.mode == DirFilterMode::SplitSlash) {
                 bool hit = (pdir != kInvalidId && df.allowed_dirs.test(pdir));
@@ -530,7 +626,7 @@ inline bool eval_name_on_entry(const FileDatabase& db, EntryRef ref, std::string
                     hit = contains_case_simd(name, t.text);
                 } else {
                     hit = contains_nocase_simd(name, t.text_lower);
-                    if (!hit && check_pinyin && t.allow_pinyin) {
+                    if (!hit && check_pinyin && t.allow_pinyin && has_non_ascii_fast(name)) {
                         hit = match_pinyin_fuzzy(name, t.text_lower, cc.fuzzy_pinyin);
                     }
                 }
@@ -676,7 +772,7 @@ bool parallel_radix_sort_keyed(std::vector<KeyedEntry>& items,
 
 // Helper to build VirtualAll dead + delta overlay for a table (DirTable or FileTable)
 template <typename Table>
-void build_virtual_overlay(const Table& tbl,
+void build_virtual_overlay(const Table& tbl, const ExtInterner& interner,
                            u32& out_live_count,
                            bool& out_clean,
                            std::vector<u32>& out_dead,
@@ -707,13 +803,13 @@ void build_virtual_overlay(const Table& tbl,
     std::string tmp;
     for (const auto& [idx, _] : tbl.renamed_base) {
         if (tbl.is_alive(idx)) {
-            tbl.get_name(idx, tmp);
+            tbl.get_name(idx, tmp, interner);
             extras.emplace_back(tmp, idx);
         }
     }
     for (u32 i = bc; i < total; ++i) {
         if (tbl.is_alive(i)) {
-            tbl.get_name(i, tmp);
+            tbl.get_name(i, tmp, interner);
             extras.emplace_back(tmp, i);
         }
     }
@@ -721,9 +817,10 @@ void build_virtual_overlay(const Table& tbl,
         return compare_nocase_ascii(a.first, b.first) < 0;
     });
 
+    const auto ext_lk = tbl.ext_lookup(interner);
     out_delta.reserve(extras.size());
     for (const auto& [nm, idx] : extras) {
-        const u32 raw_lb = tbl.base_names.lower_bound_nocase(nm);
+        const u32 raw_lb = tbl.base_names.lower_bound_nocase(nm, ext_lk);
         const u32 dead_before = static_cast<u32>(
             std::lower_bound(out_dead.begin(), out_dead.end(), raw_lb) - out_dead.begin());
         out_delta.push_back(VirtualDeltaItem{ raw_lb - dead_before, idx });
@@ -833,9 +930,9 @@ QueryResult QueryEngine::execute(
             res.used_virtual_all = true;
             res.virtual_sort     = sort;
             res.virtual_db_epoch = db_epoch;
-            build_virtual_overlay(dirs, res.virtual_dir_count, res.virtual_dirs_clean,
+            build_virtual_overlay(dirs, db_.exts(), res.virtual_dir_count, res.virtual_dirs_clean,
                                   res.virtual_dead_dirs, res.virtual_delta_dirs);
-            build_virtual_overlay(files, res.virtual_file_count, res.virtual_files_clean,
+            build_virtual_overlay(files, db_.exts(), res.virtual_file_count, res.virtual_files_clean,
                                   res.virtual_dead_files, res.virtual_delta_files);
             cache_valid_ = false;
             res.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -968,6 +1065,7 @@ QueryResult QueryEngine::execute(
             const u64* blooms_raw = reinterpret_cast<const u64*>(table.base_names.block_blooms());
             const bool has_renamed = !table.renamed_base.empty();
             const bool has_dead = !table.dead_base_ids.empty();
+            const auto ext_lk = table.ext_lookup(db_.exts());
 
             std::vector<EntryRef> base_hits;
             if (nb > 0) {
@@ -1009,7 +1107,7 @@ QueryResult QueryEngine::execute(
                                 if (eval_name_on_entry(db_, ref, nm, cc, false, scratch)) {
                                     out.push_back(ref);
                                 }
-                            });
+                            }, ext_lk);
                         }
                     }
                 });
@@ -1039,7 +1137,7 @@ QueryResult QueryEngine::execute(
                     if (idx >= table.size() || !table.is_alive(idx)) return;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
                     if (!eval_meta_on_entry(db_, ref, cc)) return;
-                    const auto nm = table.get_name_buf(idx, name_buf, name_cap);
+                    const auto nm = table.get_name_buf(idx, name_buf, name_cap, db_.exts());
                     if (eval_name_on_entry(db_, ref, nm, cc, true, scratch)) {
                         // Avoid duplicating an entry already emitted by Pass A (base_hits is sorted by index!)
                         if (idx < bc && !table.is_renamed_base(idx)) {
@@ -1084,7 +1182,7 @@ QueryResult QueryEngine::execute(
                 for (const auto& [idx, _] : table.renamed_base) {
                     if (!table.is_alive(idx)) continue;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf));
+                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf), db_.exts());
                     if (eval_clause_full(db_, ref, nm, cc, true, scratch)) {
                         extra_hits.push_back(ref);
                     }
@@ -1092,7 +1190,7 @@ QueryResult QueryEngine::execute(
                 for (u32 idx = bc; idx < table.size(); ++idx) {
                     if (!table.is_alive(idx)) continue;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf));
+                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf), db_.exts());
                     if (eval_clause_full(db_, ref, nm, cc, true, scratch)) {
                         extra_hits.push_back(ref);
                     }
@@ -1188,82 +1286,239 @@ QueryResult QueryEngine::execute(
             return res;
         }
 
+        auto merge_shards_parallel = [&](std::vector<std::vector<EntryRef>>& shards, std::vector<EntryRef>& dst) {
+            std::vector<size_t> offs(shards.size() + 1, 0);
+            for (size_t t = 0; t < shards.size(); ++t) offs[t + 1] = offs[t] + shards[t].size();
+            const size_t total_sz = offs.back();
+            if (total_sz == 0) return;
+            const size_t base_pos = dst.size();
+            dst.resize(base_pos + total_sz);
+            if (total_sz >= 65536 && nthreads > 1) {
+                pool.parallel_for(shards.size(), 1, [&](u32, size_t tb, size_t te) {
+                    for (size_t t = tb; t < te; ++t) {
+                        if (!shards[t].empty()) {
+                            std::memcpy(dst.data() + base_pos + offs[t], shards[t].data(),
+                                        shards[t].size() * sizeof(EntryRef));
+                        }
+                    }
+                });
+            } else {
+                for (size_t t = 0; t < shards.size(); ++t) {
+                    if (!shards[t].empty()) {
+                        std::memcpy(dst.data() + base_pos + offs[t], shards[t].data(),
+                                    shards[t].size() * sizeof(EntryRef));
+                    }
+                }
+            }
+        };
+
         auto scan_table_general = [&](const auto& table, bool is_dir) {
             const u32 bc = table.base_count();
             const u32 nb = table.base_names.block_count();
             const u32 total = table.size();
             const bool has_renamed = !table.renamed_base.empty();
             const bool has_dead = !table.dead_base_ids.empty();
+            const auto ext_lk = table.ext_lookup(db_.exts());
 
             std::vector<EntryRef> base_hits;
 
             if (!any_needs_name) {
                 // ZERO-DECODE METADATA-ONLY SCAN! Never touches BlockNameArena!
                 if (bc > 0) {
-                    std::vector<std::vector<EntryRef>> shards(nthreads);
-                    pool.parallel_for(bc, 16384, [&](u32 tid, size_t b, size_t e) {
-                        auto& out = shards[tid];
-                        for (size_t i = b; i < e; ++i) {
-                            if ((i & 4095u) == 0 && is_cancelled()) return;
-                            const u32 idx = static_cast<u32>(i);
-                            if (has_dead && !table.is_alive(idx)) continue;
-                            if (has_renamed && table.is_renamed_base(idx)) continue;
-                            const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                            bool hit = false;
-                            for (const auto& cc : clauses) {
-                                if (eval_meta_on_entry(db_, ref, cc)) { hit = true; break; }
+                    bool handled_fast = false;
+
+                    // Fast-path A: Single frequent extension (*.md, ext:cpp, *.png) via AVX2 _mm256_cmpeq_epi8!
+                    if constexpr (std::is_same_v<std::decay_t<decltype(table)>, FileTable>) {
+                        if (!is_dir && clauses.size() == 1 && clauses[0].has_ext_filter &&
+                            clauses[0].dir_filters.empty() && clauses[0].meta_terms.empty() &&
+                            !clauses[0].has_empty_dir_filter) {
+                            const auto& cc = clauses[0];
+                            if (cc.single_ext8 < CompactExtColumn::kRareSentinel) {
+                                handled_fast = true;
+                                const u8 target = cc.single_ext8;
+                                const u8* e8_data = table.exts.ext_id8.data();
+                                std::vector<std::vector<EntryRef>> shards(nthreads);
+                                pool.parallel_for(bc, 32768, [&](u32 tid, size_t b, size_t e) {
+                                    auto& out = shards[tid];
+                                    u32 buf[512];
+                                    size_t cur = b;
+                                    while (cur < e) {
+                                        if (is_cancelled()) return;
+                                        size_t next = cur;
+                                        const size_t cnt = scan_u8_eq_simd(e8_data, cur, e, target, buf, 512, next);
+                                        cur = next;
+                                        for (size_t k = 0; k < cnt; ++k) {
+                                            const u32 idx = buf[k];
+                                            if (has_dead && !table.is_alive(idx)) continue;
+                                            if (has_renamed && table.is_renamed_base(idx)) continue;
+                                            out.push_back(EntryRef::make_file(idx));
+                                        }
+                                    }
+                                });
+                                if (is_cancelled()) return;
+                                merge_shards_parallel(shards, base_hits);
+                            } else if (cc.rare_ext_only) {
+                                // Fast-path B: Rare-only ext filter scans ONLY ~294K rare_ids instead of 26.75M!
+                                handled_fast = true;
+                                const auto& rids = table.exts.rare_ids;
+                                const auto& rexts = table.exts.rare_exts;
+                                for (size_t k = 0; k < rids.size(); ++k) {
+                                    const u32 idx = rids[k];
+                                    if (idx >= bc) break;
+                                    const u16 eid = rexts[k];
+                                    if (eid < cc.ext_mask.size() && cc.ext_mask[eid]) {
+                                        if (has_dead && !table.is_alive(idx)) continue;
+                                        if (has_renamed && table.is_renamed_base(idx)) continue;
+                                        base_hits.push_back(EntryRef::make_file(idx));
+                                    }
+                                }
                             }
-                            if (hit) out.push_back(ref);
                         }
-                    });
-                    if (is_cancelled()) return;
-                    size_t add_sz = 0;
-                    for (const auto& s : shards) add_sz += s.size();
-                    base_hits.reserve(add_sz);
-                    for (const auto& s : shards) base_hits.insert(base_hits.end(), s.begin(), s.end());
+                        // Fast-path C: Pure DirOnly path filter (e.g. d:\engine\) reads ONLY 1 u32/file!
+                        if (!handled_fast && !is_dir && clauses.size() == 1 && !clauses[0].has_ext_filter &&
+                            clauses[0].meta_terms.empty() && !clauses[0].has_empty_dir_filter &&
+                            clauses[0].dir_filters.size() == 1 &&
+                            clauses[0].dir_filters[0].mode == DirFilterMode::DirOnly &&
+                            !clauses[0].dir_filters[0].negated && table.parent_dir_hi.empty()) {
+                            handled_fast = true;
+                            const auto& allowed = clauses[0].dir_filters[0].allowed_dirs;
+                            const u32* pf = table.parent_and_flags.data();
+                            const u64* words = allowed.words.data();
+                            const u32 nd_lim = db_.dirs().size();
+                            std::vector<std::vector<EntryRef>> shards(nthreads);
+                            pool.parallel_for(bc, 32768, [&](u32 tid, size_t b, size_t e) {
+                                auto& out = shards[tid];
+                                for (size_t i = b; i < e; ++i) {
+                                    if ((i & 16383u) == 0 && is_cancelled()) return;
+                                    const u32 v = pf[i];
+                                    if (has_dead && (v & kFileAliveBit) == 0) continue;
+                                    const u32 pd = v & kFileParentMask24;
+                                    if (pd < nd_lim && ((words[pd >> 6] >> (pd & 63u)) & 1ULL) != 0) {
+                                        if (has_renamed && table.is_renamed_base(static_cast<u32>(i))) continue;
+                                        out.push_back(EntryRef::make_file(static_cast<u32>(i)));
+                                    }
+                                }
+                            });
+                            if (is_cancelled()) return;
+                            merge_shards_parallel(shards, base_hits);
+                        }
+                    }
+
+                    if (!handled_fast) {
+                        std::vector<std::vector<EntryRef>> shards(nthreads);
+                        pool.parallel_for(bc, 16384, [&](u32 tid, size_t b, size_t e) {
+                            auto& out = shards[tid];
+                            for (size_t i = b; i < e; ++i) {
+                                if ((i & 4095u) == 0 && is_cancelled()) return;
+                                const u32 idx = static_cast<u32>(i);
+                                if (has_dead && !table.is_alive(idx)) continue;
+                                if (has_renamed && table.is_renamed_base(idx)) continue;
+                                const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
+                                bool hit = false;
+                                for (const auto& cc : clauses) {
+                                    if (eval_meta_on_entry(db_, ref, cc)) { hit = true; break; }
+                                }
+                                if (hit) out.push_back(ref);
+                            }
+                        });
+                        if (is_cancelled()) return;
+                        merge_shards_parallel(shards, base_hits);
+                    }
                 }
             } else {
                 // BLOCK-STREAMING PARALLEL SCAN (pre-filters metadata per block BEFORE decoding!)
                 if (nb > 0) {
+                    const bool single_clause = (clauses.size() == 1);
+                    const bool fast_single_char = single_clause &&
+                        clauses[0].dir_filters.empty() &&
+                        clauses[0].name_terms.size() == 1 &&
+                        clauses[0].name_terms[0]->kind == TermKind::Substring &&
+                        !clauses[0].name_terms[0]->negated &&
+                        !clauses[0].name_terms[0]->case_sensitive &&
+                        !clauses[0].name_terms[0]->whole_word &&
+                        clauses[0].name_terms[0]->text_lower.size() == 1;
+                    const bool no_meta_single = single_clause &&
+                        !clauses[0].has_ext_filter && clauses[0].dir_filters.empty() &&
+                        clauses[0].meta_terms.empty() && !clauses[0].has_empty_dir_filter &&
+                        (is_dir ? clauses[0].allow_dirs : clauses[0].allow_files);
+
                     std::vector<std::vector<EntryRef>> shards(nthreads);
                     pool.parallel_for(nb, 256, [&](u32 tid, size_t b_start, size_t b_end) {
                         auto& out = shards[tid];
                         std::string scratch;
+                        if (fast_single_char) {
+                            const auto& cc = clauses[0];
+                            const auto& t0 = *cc.name_terms[0];
+                            const char ch0 = t0.text_lower[0];
+                            const bool allow_py = t0.allow_pinyin;
+                            const u16 fuzzy_py = cc.fuzzy_pinyin;
+                            for (size_t blk = b_start; blk < b_end; ++blk) {
+                                if ((blk & 255u) == 0 && is_cancelled()) return;
+                                const u32 i0 = static_cast<u32>(blk) << BlockNameArena::kBlockShift;
+                                const u32 n = std::min<u32>(BlockNameArena::kBlockSize, bc - i0);
+                                u16 cand_mask = 0;
+                                if (no_meta_single && !has_dead && !has_renamed) {
+                                    cand_mask = 0xFFFFu;
+                                } else {
+                                    for (u32 s = 0; s < n; ++s) {
+                                        const u32 idx = i0 + s;
+                                        if (has_dead && !table.is_alive(idx)) continue;
+                                        if (has_renamed && table.is_renamed_base(idx)) continue;
+                                        const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
+                                        if (no_meta_single || eval_meta_on_entry(db_, ref, cc)) {
+                                            cand_mask |= static_cast<u16>(1u << s);
+                                        }
+                                    }
+                                    if (cand_mask == 0) continue;
+                                }
+                                table.base_names.for_each_in_block(static_cast<u32>(blk), [&](u32 idx, std::string_view nm) {
+                                    if (cand_mask != 0xFFFFu && (cand_mask & (1u << (idx & BlockNameArena::kBlockMask))) == 0) return;
+                                    if (contains_char_nocase_fast(nm, ch0) ||
+                                        (allow_py && has_non_ascii_fast(nm) && match_pinyin_fuzzy(nm, t0.text_lower, fuzzy_py))) {
+                                        out.push_back(is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx));
+                                    }
+                                }, ext_lk);
+                            }
+                            return;
+                        }
+
                         for (size_t blk = b_start; blk < b_end; ++blk) {
                             if ((blk & 255u) == 0 && is_cancelled()) return;
                             const u32 i0 = static_cast<u32>(blk) << BlockNameArena::kBlockShift;
                             const u32 n = std::min<u32>(BlockNameArena::kBlockSize, bc - i0);
 
-                            // Check which entries pass metadata in ANY clause before decoding!
                             u16 cand_mask = 0;
-                            for (u32 s = 0; s < n; ++s) {
-                                const u32 idx = i0 + s;
-                                if (has_dead && !table.is_alive(idx)) continue;
-                                if (has_renamed && table.is_renamed_base(idx)) continue;
-                                const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                                for (const auto& cc : clauses) {
-                                    if (eval_meta_on_entry(db_, ref, cc)) {
-                                        cand_mask |= static_cast<u16>(1u << s);
-                                        break;
+                            if (no_meta_single && !has_dead && !has_renamed) {
+                                cand_mask = 0xFFFFu;
+                            } else {
+                                for (u32 s = 0; s < n; ++s) {
+                                    const u32 idx = i0 + s;
+                                    if (has_dead && !table.is_alive(idx)) continue;
+                                    if (has_renamed && table.is_renamed_base(idx)) continue;
+                                    const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
+                                    for (const auto& cc : clauses) {
+                                        if (eval_meta_on_entry(db_, ref, cc)) {
+                                            cand_mask |= static_cast<u16>(1u << s);
+                                            break;
+                                        }
                                     }
                                 }
+                                if (cand_mask == 0) continue;
                             }
-                            if (cand_mask == 0) continue;
 
                             table.base_names.for_each_in_block(static_cast<u32>(blk), [&](u32 idx, std::string_view nm) {
-                                if ((cand_mask & (1u << (idx & BlockNameArena::kBlockMask))) == 0) return;
+                                if (cand_mask != 0xFFFFu && (cand_mask & (1u << (idx & BlockNameArena::kBlockMask))) == 0) return;
                                 const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                                if (matches_any_clause(ref, nm, true, scratch)) {
-                                    out.push_back(ref);
-                                }
-                            });
+                                // Avoid re-evaluating eval_meta_on_entry when single_clause already passed cand_mask!
+                                const bool ok_hit = single_clause
+                                    ? eval_name_on_entry(db_, ref, nm, clauses[0], true, scratch)
+                                    : matches_any_clause(ref, nm, true, scratch);
+                                if (ok_hit) out.push_back(ref);
+                            }, ext_lk);
                         }
                     });
                     if (is_cancelled()) return;
-                    size_t add_sz = 0;
-                    for (const auto& s : shards) add_sz += s.size();
-                    base_hits.reserve(add_sz);
-                    for (const auto& s : shards) base_hits.insert(base_hits.end(), s.begin(), s.end());
+                    merge_shards_parallel(shards, base_hits);
                 }
             }
 
@@ -1275,13 +1530,13 @@ QueryResult QueryEngine::execute(
                 for (const auto& [idx, _] : table.renamed_base) {
                     if (!table.is_alive(idx)) continue;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf));
+                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf), db_.exts());
                     if (matches_any_clause(ref, nm, true, scratch)) extra_hits.push_back(ref);
                 }
                 for (u32 idx = bc; idx < total; ++idx) {
                     if (!table.is_alive(idx)) continue;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
-                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf));
+                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf), db_.exts());
                     if (matches_any_clause(ref, nm, true, scratch)) extra_hits.push_back(ref);
                 }
             }
@@ -1314,8 +1569,13 @@ QueryResult QueryEngine::execute(
                     has_unsorted_extras = true;
                 }
             } else if (!base_hits.empty()) {
-                res.entries.reserve(res.entries.size() + base_hits.size());
-                res.entries.insert(res.entries.end(), base_hits.begin(), base_hits.end());
+                if (res.entries.empty()) {
+                    res.entries = std::move(base_hits);
+                } else {
+                    const size_t old_sz = res.entries.size();
+                    res.entries.resize(old_sz + base_hits.size());
+                    std::memcpy(res.entries.data() + old_sz, base_hits.data(), base_hits.size() * sizeof(EntryRef));
+                }
             }
         };
 
@@ -1432,22 +1692,22 @@ void QueryEngine::sort_results(std::vector<EntryRef>& entries, SortSpec sort,
         }
         case SortColumn::Size: {
             if (n >= 32768) {
-                // Parallel O(N) 32-bit LSD radix sort on size32 (dirs separated, exact 64-bit tie-break on >=4GB!)
+                // Parallel O(N) 32-bit LSD radix sort on compact size32 (exact 64-bit tie-break on >=4GB!)
                 std::vector<EntryRef> dirs_only;
                 std::vector<KeyedEntry> f_keys;
                 f_keys.reserve(n);
-                const auto& size32 = db_.files().size32;
+                const auto& files = db_.files();
                 for (EntryRef r : entries) {
                     if (r.is_dir()) dirs_only.push_back(r);
                     else {
-                        const u32 sz = size32[r.index()];
+                        const u32 sz = files.get_size32(r.index());
                         f_keys.push_back(KeyedEntry{ asc ? sz : ~sz, r });
                     }
                 }
                 if (!parallel_radix_sort_keyed(f_keys, cancel_gen, expected_gen)) return;
 
                 // Exact 64-bit sort on the tiny subrange of >=4GB files (key == 0xFFFFFFFF if asc, 0 if desc)
-                if (!db_.files().size_overflow.empty() && !f_keys.empty()) {
+                if (files.sizes.has_overflow64() && !f_keys.empty()) {
                     if (asc) {
                         size_t tail = f_keys.size();
                         while (tail > 0 && f_keys[tail - 1].key == kCompactOverflow32) --tail;
@@ -1490,12 +1750,14 @@ void QueryEngine::sort_results(std::vector<EntryRef>& entries, SortSpec sort,
             const bool is_mod = (sort.column == SortColumn::DateModified);
             if (n >= 32768) {
                 std::vector<KeyedEntry> keys(n);
-                const auto& dm = is_mod ? db_.dirs().mtime32 : db_.dirs().ctime32;
-                const auto& fm = is_mod ? db_.files().mtime32 : db_.files().ctime32;
+                const auto& dirs = db_.dirs();
+                const auto& files = db_.files();
                 pool.parallel_for(n, 16384, [&](u32, size_t b, size_t e) {
                     for (size_t i = b; i < e; ++i) {
                         const EntryRef r = entries[i];
-                        const u32 t32 = r.is_dir() ? dm[r.index()] : fm[r.index()];
+                        const u32 t32 = is_mod
+                            ? (r.is_dir() ? dirs.mtime32[r.index()] : files.mtime32[r.index()])
+                            : (r.is_dir() ? dirs.get_ctime32(r.index()) : files.get_ctime32(r.index()));
                         keys[i] = KeyedEntry{ asc ? t32 : ~t32, r };
                     }
                 });
@@ -1526,11 +1788,11 @@ void QueryEngine::sort_results(std::vector<EntryRef>& entries, SortSpec sort,
                 std::vector<EntryRef> dirs_only;
                 std::vector<KeyedEntry> f_keys;
                 f_keys.reserve(n);
-                const auto& ext_ids = db_.files().ext_id;
+                const auto& files = db_.files();
                 for (EntryRef r : entries) {
                     if (r.is_dir()) dirs_only.push_back(r);
                     else {
-                        const u16 rk = ext_rank[ext_ids[r.index()]];
+                        const u16 rk = ext_rank[files.get_ext_id(r.index())];
                         f_keys.push_back(KeyedEntry{ asc ? static_cast<u32>(rk) : static_cast<u32>(65535u - rk), r });
                     }
                 }
@@ -1539,10 +1801,11 @@ void QueryEngine::sort_results(std::vector<EntryRef>& entries, SortSpec sort,
                 for (EntryRef r : dirs_only) entries[p++] = r;
                 for (const auto& ke : f_keys) entries[p++] = ke.ref;
             } else {
+                const auto& files = db_.files();
                 std::sort(entries.begin(), entries.end(), [&](EntryRef a, EntryRef b) {
                     if (a.is_dir() != b.is_dir()) return a.is_dir();
-                    const u16 ra = a.is_dir() ? 0 : ext_rank[db_.files().ext_id[a.index()]];
-                    const u16 rb = b.is_dir() ? 0 : ext_rank[db_.files().ext_id[b.index()]];
+                    const u16 ra = a.is_dir() ? 0 : ext_rank[files.get_ext_id(a.index())];
+                    const u16 rb = b.is_dir() ? 0 : ext_rank[files.get_ext_id(b.index())];
                     if (ra != rb) return asc ? (ra < rb) : (ra > rb);
                     return a.index() < b.index();
                 });

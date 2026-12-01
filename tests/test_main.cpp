@@ -1,4 +1,5 @@
 #include "core/block_arena.h"
+#include "core/compact_columns.h"
 #include "core/pinyin.h"
 #include "core/simd_search.h"
 #include "core/utf8.h"
@@ -508,6 +509,25 @@ void test_database_query_and_persistence() {
         HS_EXPECT(r_split.entries.size() == expected && expected > 0,
                   "SplitSlash PathSubstr (d:\\engine_0) matches brute-force full-path count exactly");
 
+        auto r_dironly = qe.execute("d:\\engine_0\\", opts, sort);
+        size_t exp_dironly = 0;
+        for (hs::u32 i = 0; i < db.dirs().size(); ++i) {
+            if (!db.dirs().is_alive(i)) continue;
+            db.get_entry_full_path(hs::EntryRef::make_dir(i), fp);
+            fp.push_back('\\');
+            if (hs::contains_nocase_simd(fp, "d:\\engine_0\\")) ++exp_dironly;
+        }
+        for (hs::u32 i = 0; i < db.files().size(); ++i) {
+            if (!db.files().is_alive(i)) continue;
+            db.get_entry_full_path(hs::EntryRef::make_file(i), fp);
+            if (hs::contains_nocase_simd(fp, "d:\\engine_0\\")) ++exp_dironly;
+        }
+        HS_EXPECT(r_dironly.entries.size() == exp_dironly && exp_dironly > 0,
+                  "DirOnly PathSubstr (d:\\engine_0\\) matches brute-force count exactly");
+
+        auto r_zdrive = qe.execute("z:\\nonexistent\\", opts, sort);
+        HS_EXPECT(r_zdrive.entries.empty(), "Drive-prefix filter skips non-matching volumes cleanly");
+
         auto r_empty = qe.execute("empty:", opts, sort);
         for (auto ref : r_empty.entries) HS_EXPECT(ref.is_dir(), "empty: returns only dirs");
     }
@@ -564,6 +584,114 @@ void test_block_arena_and_bloom_simd() {
         }
     }
     HS_EXPECT(n_simd == n_scalar && found_target_block, "AVX2 VPTEST Bloom256 scan matches scalar with zero false negatives");
+
+    // Verify BlockNameArena v4 ext stripping (exact lowercase stripped, mixed-case .PNG preserved verbatim!)
+    {
+        std::vector<std::string> fnames = {
+            "alpha_001.cpp", "alpha_001.meta", "alpha_001.PNG", "alpha_002.cpp",
+            "alpha_002.meta", "beta_long_prefix_" + std::string(150, 'x') + "_1.json",
+            "beta_long_prefix_" + std::string(150, 'x') + "_2.json", ".gitignore"
+        };
+        std::sort(fnames.begin(), fnames.end(), [](const std::string& a, const std::string& b) {
+            return hs::compare_nocase_ascii(a, b) < 0;
+        });
+        hs::ExtInterner ext_i;
+        std::vector<hs::u16> fexts;
+        hs::BlockNameArena::Builder fb;
+        for (const auto& s : fnames) {
+            const hs::u16 eid = ext_i.intern(hs::FileDatabase::extract_ext(s));
+            fexts.push_back(eid);
+            fb.append(s, ext_i.name(eid));
+        }
+        hs::BlockNameArena farena;
+        fb.finish(farena);
+        auto ext_lk = [&](hs::u32 idx) noexcept { return ext_i.name(fexts[idx]); };
+        bool ext_rt_ok = true;
+        char sbuf[1024];
+        for (hs::u32 i = 0; i < fnames.size(); ++i) {
+            farena.get_entry(i, out, ext_lk);
+            const auto sv = farena.get_entry_buf(i, sbuf, sizeof(sbuf), ext_lk);
+            if (out != fnames[i] || sv != fnames[i]) { ext_rt_ok = false; break; }
+        }
+        HS_EXPECT(ext_rt_ok, "BlockNameArena v4 ext-strip + mixed-case .PNG + >126 shared prefix roundtrip exact");
+
+        const hs::u32 lb2 = farena.lower_bound_nocase("alpha_001.PNG", ext_lk);
+        farena.get_entry(lb2, out, ext_lk);
+        HS_EXPECT(out == "alpha_001.PNG", "BlockNameArena v4 lower_bound_nocase with ext_lookup exact");
+    }
+
+    // Verify scan_u8_eq_simd AVX2 parity against scalar across 1000 elements
+    {
+        std::vector<hs::u8> arr(1000, 0);
+        std::vector<hs::u32> expected;
+        for (hs::u32 i = 0; i < 1000; ++i) {
+            arr[i] = static_cast<hs::u8>((i * 37u) % 251u);
+            if (arr[i] == 42u) expected.push_back(i);
+        }
+        std::vector<hs::u32> got;
+        hs::u32 tmp_idx[64];
+        size_t pos = 0;
+        while (pos < arr.size()) {
+            size_t next = pos;
+            const size_t cnt = hs::scan_u8_eq_simd(arr.data(), pos, arr.size(), 42u, tmp_idx, 64, next);
+            pos = next;
+            got.insert(got.end(), tmp_idx, tmp_idx + cnt);
+        }
+        HS_EXPECT(got == expected, "AVX2 scan_u8_eq_simd matches scalar 100%");
+    }
+
+    // Verify CompactCtimeColumn, CompactSizeColumn, and CompactExtColumn exact lossless behavior
+    {
+        constexpr hs::u32 N = 300;
+        std::vector<hs::u32> mt(N);
+        std::vector<hs::u64> ct(N);
+        for (hs::u32 i = 0; i < N; ++i) {
+            const hs::u64 base_ft = hs::kFiletimeEpoch1970 + static_cast<hs::u64>(1700000000ULL + i * 10ULL) * hs::kFiletimeTicksPerSec;
+            mt[i] = hs::pack_filetime32(base_ft);
+            ct[i] = (i % 5 == 0) ? (base_ft - 3600ULL * hs::kFiletimeTicksPerSec) : base_ft;
+        }
+        ct[123] = 50000000000ULL; // pre-1970 overflow!
+        hs::CompactCtimeColumn ccol;
+        ccol.build_from_u64(N, ct.data(), mt.data());
+        bool ct_ok = true;
+        for (hs::u32 i = 0; i < N; ++i) {
+            if (ccol.get_ctime(i, mt[i]) != ct[i]) { ct_ok = false; break; }
+        }
+        HS_EXPECT(ct_ok, "CompactCtimeColumn rank-indexed sparse lookup 100% lossless (incl. overflow)");
+
+        std::vector<hs::u64> sz(N);
+        for (hs::u32 i = 0; i < N; ++i) {
+            if (i % 9 == 0) sz[i] = 100000ULL + i * 1024ULL;
+            else sz[i] = i * 100ULL;
+        }
+        sz[77] = 6000000000ULL; // >4GB overflow!
+        hs::CompactSizeColumn scol;
+        scol.build_from_getter(N, [&](hs::u32 i) { return sz[i]; }, 16);
+        bool sz_ok = true;
+        for (hs::u32 i = 0; i < N; ++i) {
+            if (scol.get_size(i) != sz[i]) { sz_ok = false; break; }
+        }
+        scol.update_live(10, 500000ULL);   // small -> large
+        scol.update_live(9, 1234ULL);      // large -> small
+        scol.update_live(18, 7000000000ULL); // large -> >4GB
+        HS_EXPECT(sz_ok && scol.get_size(10) == 500000ULL && scol.get_size(9) == 1234ULL &&
+                  scol.get_size(18) == 7000000000ULL,
+                  "CompactSizeColumn rank-indexed + live modify small/large/>4GB 100% lossless");
+
+        hs::CompactExtColumn ecol;
+        ecol.build_from_getter(N, [](hs::u32 i) -> hs::u16 {
+            return (i % 50 == 0) ? static_cast<hs::u16>(300 + i) : static_cast<hs::u16>(i % 200);
+        }, 16);
+        bool ext_ok = true;
+        for (hs::u32 i = 0; i < N; ++i) {
+            const hs::u16 exp = (i % 50 == 0) ? static_cast<hs::u16>(300 + i) : static_cast<hs::u16>(i % 200);
+            if (ecol.get_ext_id(i) != exp) { ext_ok = false; break; }
+        }
+        ecol.update_live(5, 999);
+        ecol.update_live(50, 7);
+        HS_EXPECT(ext_ok && ecol.get_ext_id(5) == 999 && ecol.get_ext_id(50) == 7,
+                  "CompactExtColumn u8 + rare fallback + live update 100% lossless");
+    }
 }
 
 void test_updater_json_and_semver() {
