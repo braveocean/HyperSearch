@@ -127,7 +127,9 @@ struct CompiledClause {
     Bloom256         bloom_mask{};
     bool             needs_name = false;
     bool             has_pinyin_term = false;
+    u16              fuzzy_pinyin = kFuzzyDefault;
     const QueryTerm* primary_pinyin = nullptr;
+    FuzzyCharFilter  primary_pinyin_filter{};
 };
 
 bool search_file_content_mmap(const FileDatabase& db, EntryRef ref, const QueryTerm& term) {
@@ -178,9 +180,11 @@ Bloom256 extract_wildcard_bloom(std::string_view pat) noexcept {
 
 CompiledClause compile_clause(const FileDatabase& db, const AndClause& clause,
                               QuickFilter qf, const std::vector<u8>& qf_ext_mask,
+                              u16 fuzzy_pinyin,
                               const std::atomic<u64>* cancel_gen, u64 expected_gen) {
     CompiledClause cc;
     cc.raw = &clause;
+    cc.fuzzy_pinyin = fuzzy_pinyin;
 
     auto is_cancelled = [&]() noexcept {
         return cancel_gen && cancel_gen->load(std::memory_order_relaxed) != expected_gen;
@@ -378,6 +382,10 @@ CompiledClause compile_clause(const FileDatabase& db, const AndClause& clause,
         }
     }
 
+    if (cc.primary_pinyin) {
+        cc.primary_pinyin_filter = build_fuzzy_char_filter(cc.primary_pinyin->text_lower, cc.fuzzy_pinyin);
+    }
+
     return cc;
 }
 
@@ -523,8 +531,7 @@ inline bool eval_name_on_entry(const FileDatabase& db, EntryRef ref, std::string
                 } else {
                     hit = contains_nocase_simd(name, t.text_lower);
                     if (!hit && check_pinyin && t.allow_pinyin) {
-                        const std::string_view py = db.get_pinyin(ref);
-                        if (!py.empty()) hit = contains_case_simd(py, t.text_lower);
+                        hit = match_pinyin_fuzzy(name, t.text_lower, cc.fuzzy_pinyin);
                     }
                 }
                 break;
@@ -866,11 +873,13 @@ QueryResult QueryEngine::execute(
     std::vector<CompiledClause> clauses;
     if (pq.or_clauses.empty()) {
         static const AndClause kEmptyClause{};
-        clauses.push_back(compile_clause(db_, kEmptyClause, opts.filter, qf_ext_mask, cancel_gen, expected_gen));
+        clauses.push_back(compile_clause(db_, kEmptyClause, opts.filter, qf_ext_mask,
+                                         opts.fuzzy_pinyin, cancel_gen, expected_gen));
     } else {
         clauses.reserve(pq.or_clauses.size());
         for (const auto& c : pq.or_clauses) {
-            clauses.push_back(compile_clause(db_, c, opts.filter, qf_ext_mask, cancel_gen, expected_gen));
+            clauses.push_back(compile_clause(db_, c, opts.filter, qf_ext_mask,
+                                             opts.fuzzy_pinyin, cancel_gen, expected_gen));
             if (is_cancelled()) { res.cancelled = true; return res; }
         }
     }
@@ -888,12 +897,13 @@ QueryResult QueryEngine::execute(
 
     // --- Path 1: Parallel Incremental Narrowing Cache (< 0.1 - 1 ms when typing smoothly!) ---
     const bool same_opts =
-        cache_opts_.match_case == opts.match_case &&
-        cache_opts_.match_word == opts.match_word &&
-        cache_opts_.match_path == opts.match_path &&
-        cache_opts_.use_regex  == opts.use_regex &&
-        cache_opts_.use_pinyin == opts.use_pinyin &&
-        cache_opts_.filter     == opts.filter;
+        cache_opts_.match_case   == opts.match_case &&
+        cache_opts_.match_word   == opts.match_word &&
+        cache_opts_.match_path   == opts.match_path &&
+        cache_opts_.use_regex    == opts.use_regex &&
+        cache_opts_.use_pinyin   == opts.use_pinyin &&
+        cache_opts_.fuzzy_pinyin == opts.fuzzy_pinyin &&
+        cache_opts_.filter       == opts.filter;
 
     const bool can_narrow =
         cache_valid_ &&
@@ -1011,16 +1021,25 @@ QueryResult QueryEngine::execute(
                 for (const auto& s : shards) base_hits.insert(base_hits.end(), s.begin(), s.end());
             }
 
-            // Pass B: Sparse PinyinIndex AVX2 side-scan (ONLY CJK entries: ~0.05 ms!)
+            // Pass B: Ultra-compact Sparse PinyinIndex side-scan (~0.02 ms char-mask prefilter + fuzzy DP!)
             std::vector<EntryRef> extra_hits;
             if (cc.has_pinyin_term && !table.pinyin.empty()) {
-                std::string scratch;
-                char name_buf[1024];
-                auto eval_cjk_id = [&](u32 idx) {
+                std::vector<u32> cands;
+                if (cc.primary_pinyin) {
+                    cands.reserve(256);
+                    table.pinyin.for_each_candidate(cc.primary_pinyin_filter, [&](u32 idx) {
+                        cands.push_back(idx);
+                    });
+                } else {
+                    cands = table.pinyin.entry_ids();
+                }
+
+                auto eval_cjk_id = [&](u32 idx, std::string& scratch, char* name_buf, size_t name_cap,
+                                       std::vector<EntryRef>& out_vec) {
                     if (idx >= table.size() || !table.is_alive(idx)) return;
                     const EntryRef ref = is_dir ? EntryRef::make_dir(idx) : EntryRef::make_file(idx);
                     if (!eval_meta_on_entry(db_, ref, cc)) return;
-                    const auto nm = table.get_name_buf(idx, name_buf, sizeof(name_buf));
+                    const auto nm = table.get_name_buf(idx, name_buf, name_cap);
                     if (eval_name_on_entry(db_, ref, nm, cc, true, scratch)) {
                         // Avoid duplicating an entry already emitted by Pass A (base_hits is sorted by index!)
                         if (idx < bc && !table.is_renamed_base(idx)) {
@@ -1029,13 +1048,32 @@ QueryResult QueryEngine::execute(
                                 return;
                             }
                         }
-                        extra_hits.push_back(ref);
+                        out_vec.push_back(ref);
                     }
                 };
-                if (cc.primary_pinyin) {
-                    table.pinyin.search_substr_avx2(cc.primary_pinyin->text_lower, eval_cjk_id);
+
+                if (cands.size() >= 1024 && nthreads > 1) {
+                    std::vector<std::vector<EntryRef>> py_shards(nthreads);
+                    pool.parallel_for(cands.size(), 256, [&](u32 tid, size_t b, size_t e) {
+                        auto& out = py_shards[tid];
+                        std::string scratch;
+                        char name_buf[1024];
+                        for (size_t k = b; k < e; ++k) {
+                            if ((k & 255u) == 0 && is_cancelled()) return;
+                            eval_cjk_id(cands[k], scratch, name_buf, sizeof(name_buf), out);
+                        }
+                    });
+                    if (is_cancelled()) return;
+                    size_t tot = 0;
+                    for (const auto& s : py_shards) tot += s.size();
+                    extra_hits.reserve(tot);
+                    for (const auto& s : py_shards) extra_hits.insert(extra_hits.end(), s.begin(), s.end());
                 } else {
-                    for (u32 idx : table.pinyin.entry_ids()) eval_cjk_id(idx);
+                    std::string scratch;
+                    char name_buf[1024];
+                    for (u32 idx : cands) {
+                        eval_cjk_id(idx, scratch, name_buf, sizeof(name_buf), extra_hits);
+                    }
                 }
             }
 
@@ -1587,7 +1625,8 @@ std::vector<MatchSpan> QueryEngine::compute_highlights(
     const std::vector<std::string>& literals,
     const std::vector<std::string>& pinyins,
     bool case_sensitive,
-    bool use_pinyin) {
+    bool use_pinyin,
+    u16 fuzzy_pinyin) {
 
     std::vector<MatchSpan> spans;
     if (filename.empty()) return spans;
@@ -1602,10 +1641,14 @@ std::vector<MatchSpan> QueryEngine::compute_highlights(
         }
     }
 
-    if (spans.empty() && use_pinyin && !pinyins.empty()) {
+    if (use_pinyin && !pinyins.empty()) {
         for (const auto& py : pinyins) {
-            const MatchSpan sp = find_pinyin_highlight_span(filename, py);
-            if (sp.length > 0) spans.push_back(sp);
+            if (py.empty()) continue;
+            // Only highlight pinyin span if this token wasn't already matched literally
+            if (find_nocase_simd(filename, py) == std::string_view::npos) {
+                const MatchSpan sp = find_pinyin_highlight_span(filename, py, fuzzy_pinyin);
+                if (sp.length > 0) spans.push_back(sp);
+            }
         }
     }
 

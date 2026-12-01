@@ -81,7 +81,8 @@ public:
         const std::vector<std::string>& literals,
         const std::vector<std::string>& pinyins,
         bool case_sensitive,
-        bool use_pinyin);
+        bool use_pinyin,
+        u16 fuzzy_pinyin = kFuzzyDefault);
 
     void invalidate_cache() noexcept { cache_valid_ = false; }
 

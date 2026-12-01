@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HyperSearch VERSION 0.2.0 LANGUAGES CXX)
+project(HyperSearch VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,6 +47,7 @@ endif()
 add_library(hs_engine STATIC
     src/core/utf8.cpp
     src/core/simd_search.cpp
+    src/core/pinyin_data.cpp
     src/core/pinyin.cpp
     src/core/thread_pool.cpp
     src/core/settings.cpp

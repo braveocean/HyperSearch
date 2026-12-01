@@ -1,15 +1,17 @@
 #pragma once
 
+#include "core/pinyin.h"
 #include <string>
 
 namespace hs {
 
 struct AppSettings {
-    bool auto_start        = false; // Mirrors HKCU\...\Run\HyperSearch
-    bool check_updates     = true;  // Silent GitHub Releases check on startup
-    bool minimize_to_tray  = true;  // Hide to tray when closing window
-    bool default_pinyin    = true;  // Enable Chinese Pinyin initials by default
-    bool show_preview_pane = true;  // Show right preview pane
+    bool auto_start        = false;         // Mirrors HKCU\...\Run\HyperSearch
+    bool check_updates     = true;          // Silent GitHub Releases check on startup
+    bool minimize_to_tray  = true;          // Hide to tray when closing window
+    bool default_pinyin    = true;          // Enable Chinese Pinyin (initials + full + fuzzy) by default
+    bool show_preview_pane = true;          // Show right preview pane
+    u16  fuzzy_pinyin      = kFuzzyDefault; // IME-style fuzzy Pinyin bitmask (kFuzzy*)
 };
 
 // Reads/writes HKCU\Software\Microsoft\Windows\CurrentVersion\Run ("HyperSearch")

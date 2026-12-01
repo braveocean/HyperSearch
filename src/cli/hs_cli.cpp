@@ -1,3 +1,4 @@
+#include "core/settings.h"
 #include "core/simd_search.h"
 #include "core/utf8.h"
 #include "index/db_persistence.h"
@@ -22,6 +23,7 @@ int main(int argc, char** argv) {
     bool force_rebuild = false;
     bool check_update = false;
     hs::SearchOptions opts{};
+    opts.fuzzy_pinyin = hs::load_app_settings().fuzzy_pinyin;
     hs::SortSpec sort{ hs::SortColumn::Name, true };
     std::string query;
 
@@ -36,7 +38,8 @@ int main(int argc, char** argv) {
                 "  --case             Case-sensitive search\n"
                 "  --regex            Regex search\n"
                 "  --path             Match full path\n"
-                "  --no-pinyin        Disable Chinese Pinyin initial matching\n"
+                "  --no-pinyin        Disable Chinese Pinyin (initial + full + fuzzy) matching\n"
+                "  --no-fuzzy         Disable fuzzy Pinyin rules (exact Pinyin only)\n"
                 "  --sort <col>       Sort by: name, size, dm, path, ext\n"
                 "  --desc             Sort descending\n"
                 "  --rebuild          Force full disk rescan\n"
@@ -53,6 +56,8 @@ int main(int argc, char** argv) {
             opts.match_path = true;
         } else if (arg == "--no-pinyin") {
             opts.use_pinyin = false;
+        } else if (arg == "--no-fuzzy") {
+            opts.fuzzy_pinyin = 0;
         } else if (arg == "--desc") {
             sort.ascending = false;
         } else if (arg == "--sort" && i + 1 < argc) {

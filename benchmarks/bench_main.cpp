@@ -50,9 +50,9 @@ int main(int argc, char** argv) {
 
     if (!db_file_arg.empty()) {
         hs::FileDatabase real_db;
-        bool migrated_v1 = false;
+        bool migrated = false;
         auto t0 = Clock::now();
-        const bool ok = hs::DbPersistence::load(real_db, hs::utf8_to_utf16(db_file_arg), &migrated_v1);
+        const bool ok = hs::DbPersistence::load(real_db, hs::utf8_to_utf16(db_file_arg), &migrated);
         const double load_ms = ms_since(t0);
         if (!ok) {
             std::printf("Failed to load DB: %s\n", db_file_arg.c_str());
@@ -60,9 +60,9 @@ int main(int argc, char** argv) {
         }
         const size_t est_ram = real_db.estimated_memory_bytes();
         const hs::u64 proc_ram = hs::get_process_memory_bytes();
-        std::printf("[REAL DB] Loaded %u dirs + %u files = %u objects in %.2f ms (migrated_v1=%s)\n",
+        std::printf("[REAL DB] Loaded %u dirs + %u files = %u objects in %.2f ms (migrated=%s)\n",
                     real_db.live_dir_count(), real_db.live_file_count(), real_db.total_live_count(),
-                    load_ms, migrated_v1 ? "YES" : "NO");
+                    load_ms, migrated ? "YES" : "NO");
         std::printf("          Estimated RAM: %.2f MB (%.1f bytes/entry) | Private Bytes: %.2f MB\n\n",
                     est_ram / 1048576.0,
                     real_db.total_live_count() ? static_cast<double>(est_ram) / real_db.total_live_count() : 0.0,
@@ -86,7 +86,11 @@ int main(int argc, char** argv) {
             { "\"d:\\engine\\\" (path filter)",  "d:\\engine\\",    true,  s_name, true },
             { "\"d:\\engine\" (split-slash)",    "d:\\engine",      true,  s_name, true },
             { "\"size:>500mb\"",                 "size:>500mb",     true,  s_name, true },
-            { "\"wjgl\" (pinyin=ON)",            "wjgl",            true,  s_name, true },
+            { "\"wjgl\" (pinyin initials)",       "wjgl",            true,  s_name, true },
+            { "\"wenjian\" (full pinyin)",       "wenjian",         true,  s_name, true },
+            { "\"wengjian\" (fuzzy en=eng)",     "wengjian",        true,  s_name, true },
+            { "\"shezhi\" (full pinyin)",        "shezhi",          true,  s_name, true },
+            { "\"sezhi\" (fuzzy s=sh)",          "sezhi",           true,  s_name, true },
             { "\"h\" (1-char, pinyin=ON)",       "h",               true,  s_name, true },
         };
         std::printf("    %-34s | %10s | %9s | %s\n", "Query", "Matches", "Latency", "Path");

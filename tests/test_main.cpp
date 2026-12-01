@@ -59,7 +59,7 @@ void test_simd_parity() {
 }
 
 void test_pinyin() {
-    std::printf("Running test_pinyin...\n");
+    std::printf("Running test_pinyin (full + initial + polyphone + fuzzy)...\n");
     hs::init_pinyin_table();
 
     const std::string py1 = hs::extract_pinyin_initials("文件管理方案.docx");
@@ -71,8 +71,138 @@ void test_pinyin() {
     const std::string py3 = hs::extract_pinyin_initials("pure_ascii_file.cpp");
     HS_EXPECT(py3.empty(), "Pure ASCII should produce empty Pinyin (0 bytes overhead)");
 
-    const auto span = hs::find_pinyin_highlight_span("文件管理方案.docx", "wjgl");
-    HS_EXPECT(span.start == 0 && span.length == 12, "Pinyin highlight UTF-8 byte span (4 CJK chars = 12 bytes)");
+    // Helper: verifies both match result AND zero-false-negative FuzzyCharFilter parity!
+    auto check_match = [](const char* name, const char* q, hs::u16 flags, bool expected, const char* msg) {
+        const bool got = hs::match_pinyin_fuzzy(name, q, flags);
+        HS_EXPECT(got == expected, msg);
+        if (got) {
+            const hs::u32 mask = hs::compute_pinyin_char_mask(name);
+            const auto flt = hs::build_fuzzy_char_filter(q, flags);
+            HS_EXPECT(mask != 0 && flt.passes(mask), "FuzzyCharFilter must NEVER false-negative a matching entry");
+        }
+    };
+
+    // 1. Initial Pinyin (简拼), Full Pinyin (全拼), Mixed & Prefix
+    check_match("文件管理方案.docx", "wjgl",          hs::kFuzzyDefault, true,  "Initial: wjgl");
+    check_match("文件管理方案.docx", "wj",            hs::kFuzzyDefault, true,  "Short 2-char initial: wj");
+    check_match("文件管理方案.docx", "wenjianguanli", hs::kFuzzyDefault, true,  "Full Pinyin: wenjianguanli");
+    check_match("文件管理方案.docx", "wenj",          hs::kFuzzyDefault, true,  "As-you-type prefix: wenj");
+    check_match("文件管理方案.docx", "wenji",         hs::kFuzzyDefault, true,  "As-you-type mid-syllable: wenji");
+    check_match("文件管理方案.docx", "wjguanli",      hs::kFuzzyDefault, true,  "Mixed initial+full: wjguanli");
+    check_match("中文管理.txt",      "zhwgl",         0,                 true,  "Digraph initial zh: zhwgl");
+    check_match("中文管理.txt",      "zwgl",          0,                 true,  "Single initial z without fuzzy: zwgl");
+    check_match("设置.ini",          "sz",            0,                 true,  "2-char initial on sh/zh without fuzzy: sz");
+    check_match("财务报表_2026.xlsx","cwbb_2026",     hs::kFuzzyDefault, true,  "Mixed Pinyin + ASCII suffix: cwbb_2026");
+    check_match("文件管理方案.docx", "wengu",         hs::kFuzzyDefault, false, "Non-contiguous syllables must not match");
+    check_match("pure_ascii.cpp",    "pure",          hs::kFuzzyDefault, false, "Pure ASCII returns false for pinyin matcher");
+
+    // 2. Curated filename polyphones
+    check_match("重命名工具.exe",    "chongmingming", hs::kFuzzyDefault, true,  "Polyphone 重->chong");
+    check_match("重命名工具.exe",    "cmm",           hs::kFuzzyDefault, true,  "Polyphone initial 重->c");
+    check_match("重要文档.docx",     "zhongyao",      hs::kFuzzyDefault, true,  "Polyphone 重->zhong");
+    check_match("重要文档.docx",     "zywd",          hs::kFuzzyDefault, true,  "Polyphone initial 重->z");
+    check_match("银行流水.xlsx",     "yinhang",       0,                 true,  "Polyphone 行->hang");
+    check_match("运行日志.log",      "yunxing",       0,                 true,  "Polyphone 行->xing");
+    check_match("调试参数.json",     "tiaoshi",       0,                 true,  "Polyphone 调->tiao");
+    check_match("调度系统.cpp",      "diaodu",        0,                 true,  "Polyphone 调->diao");
+    check_match("密钥管理.key",      "miyue",         0,                 true,  "Polyphone 钥->yue");
+    check_match("密钥管理.key",      "miyao",         0,                 true,  "Polyphone 钥->yao");
+    check_match("数据校验.py",       "jiaoyan",       0,                 true,  "Polyphone 校->jiao");
+    check_match("学校通知.pdf",      "xuexiao",       0,                 true,  "Polyphone 校->xiao");
+
+    // 3. ü (v / u) equivalence
+    check_match("绿色主题.png",      "lvse",          0,                 true,  "ü with v: lvse -> 绿色");
+    check_match("绿色主题.png",      "luse",          0,                 true,  "ü with u: luse -> 绿色");
+    check_match("策略文档.md",       "celve",         0,                 true,  "üe with ve: celve -> 策略");
+    check_match("策略文档.md",       "celue",         0,                 true,  "üe with ue: celue -> 策略");
+    check_match("女生照片.jpg",      "nvsheng",       0,                 true,  "nv -> 女生");
+    check_match("女生照片.jpg",      "nusheng",       0,                 true,  "nu -> 女生");
+
+    // 4. All 12 Fuzzy Pinyin pairs (tested ON vs OFF in both directions!)
+    check_match("中文文档.txt",      "zongwen",       hs::kFuzzyZ_Zh,    true,  "Fuzzy z=zh ON: zongwen -> 中文");
+    check_match("中文文档.txt",      "zongwen",       0,                 false, "Fuzzy z=zh OFF: zongwen rejected");
+    check_match("资源管理.txt",      "zhiyuan",       hs::kFuzzyZ_Zh,    true,  "Fuzzy z=zh ON: zhiyuan -> 资源");
+    check_match("资源管理.txt",      "zhiyuan",       0,                 false, "Fuzzy z=zh OFF: zhiyuan rejected");
+
+    check_match("程序设计.cpp",      "cengxu",        hs::kFuzzyC_Ch,    true,  "Fuzzy c=ch ON: cengxu -> 程序");
+    check_match("程序设计.cpp",      "cengxu",        0,                 false, "Fuzzy c=ch OFF: cengxu rejected");
+    check_match("财务报表.xlsx",     "chaiwu",        hs::kFuzzyC_Ch,    true,  "Fuzzy c=ch ON: chaiwu -> 财务");
+    check_match("财务报表.xlsx",     "chaiwu",        0,                 false, "Fuzzy c=ch OFF: chaiwu rejected");
+
+    check_match("设计方案.pdf",      "seji",          hs::kFuzzyS_Sh,    true,  "Fuzzy s=sh ON: seji -> 设计");
+    check_match("设计方案.pdf",      "seji",          0,                 false, "Fuzzy s=sh OFF: seji rejected");
+    check_match("搜索工具.exe",      "shousuo",       hs::kFuzzyS_Sh,    true,  "Fuzzy s=sh ON: shousuo -> 搜索");
+    check_match("搜索工具.exe",      "shousuo",       0,                 false, "Fuzzy s=sh OFF: shousuo rejected");
+
+    check_match("管理方案.doc",      "kuanli",        hs::kFuzzyG_K,     true,  "Fuzzy g=k ON: kuanli -> 管理");
+    check_match("管理方案.doc",      "kuanli",        hs::kFuzzyDefault, false, "Fuzzy g=k default OFF: kuanli rejected");
+    check_match("开发笔记.md",       "gaifa",         hs::kFuzzyG_K,     true,  "Fuzzy g=k ON: gaifa -> 开发");
+    check_match("开发笔记.md",       "gaifa",         hs::kFuzzyDefault, false, "Fuzzy g=k default OFF: gaifa rejected");
+
+    check_match("湖泊风景.jpg",      "fupo",          hs::kFuzzyH_F,     true,  "Fuzzy h=f ON: fupo -> 湖泊");
+    check_match("湖泊风景.jpg",      "fupo",          hs::kFuzzyDefault, false, "Fuzzy h=f default OFF: fupo rejected");
+    check_match("方案文档.docx",     "hangan",        hs::kFuzzyH_F,     true,  "Fuzzy h=f ON: hangan -> 方案");
+    check_match("方案文档.docx",     "hangan",        hs::kFuzzyDefault, false, "Fuzzy h=f default OFF: hangan rejected");
+
+    check_match("内存分析.txt",      "leicun",        hs::kFuzzyN_L,     true,  "Fuzzy n=l ON: leicun -> 内存");
+    check_match("内存分析.txt",      "leicun",        hs::kFuzzyDefault, false, "Fuzzy n=l default OFF: leicun rejected");
+    check_match("路由配置.ini",      "nuyou",         hs::kFuzzyN_L,     true,  "Fuzzy n=l ON: nuyou -> 路由");
+    check_match("路由配置.ini",      "nuyou",         hs::kFuzzyDefault, false, "Fuzzy n=l default OFF: nuyou rejected");
+
+    check_match("日志记录.log",      "lizhi",         hs::kFuzzyR_L,     true,  "Fuzzy r=l ON: lizhi -> 日志");
+    check_match("日志记录.log",      "lizhi",         hs::kFuzzyDefault, false, "Fuzzy r=l default OFF: lizhi rejected");
+    check_match("连接配置.txt",      "rianjie",       hs::kFuzzyR_L,     true,  "Fuzzy r=l ON: rianjie -> 连接");
+    check_match("连接配置.txt",      "rianjie",       hs::kFuzzyDefault, false, "Fuzzy r=l default OFF: rianjie rejected");
+
+    // Verify n=l and r=l together on 'l' (up to 6 variants with an=ang!)
+    check_match("蓝色方案.txt",      "nangse",        hs::kFuzzyN_L | hs::kFuzzyR_L | hs::kFuzzyAn_Ang, true,
+                "Combined n=l + r=l + an=ang: nangse -> 蓝色");
+    check_match("蓝色方案.txt",      "rangse",        hs::kFuzzyN_L | hs::kFuzzyR_L | hs::kFuzzyAn_Ang, true,
+                "Combined n=l + r=l + an=ang: rangse -> 蓝色");
+
+    check_match("方案设计.docx",     "fanan",         hs::kFuzzyAn_Ang,  true,  "Fuzzy an=ang ON: fanan -> 方案");
+    check_match("方案设计.docx",     "fanan",         0,                 false, "Fuzzy an=ang OFF: fanan rejected");
+    check_match("方案设计.docx",     "fangang",       hs::kFuzzyAn_Ang,  true,  "Fuzzy an=ang ON: fangang -> 方案");
+    check_match("方案设计.docx",     "fangang",       0,                 false, "Fuzzy an=ang OFF: fangang rejected");
+
+    check_match("文件管理.docx",     "wengjian",      hs::kFuzzyEn_Eng,  true,  "Fuzzy en=eng ON: wengjian -> 文件");
+    check_match("文件管理.docx",     "wengjian",      0,                 false, "Fuzzy en=eng OFF: wengjian rejected");
+    check_match("性能报告.md",       "xingnenbao",    hs::kFuzzyEn_Eng,  true,  "Fuzzy en=eng ON: xingnenbao -> 性能报");
+    check_match("性能报告.md",       "xingnenbao",    0,                 false, "Fuzzy en=eng OFF: xingnenbao rejected");
+
+    check_match("性能报告.md",       "xinneng",       hs::kFuzzyIn_Ing,  true,  "Fuzzy in=ing ON: xinneng -> 性能");
+    check_match("性能报告.md",       "xinneng",       0,                 false, "Fuzzy in=ing OFF: xinneng rejected");
+    check_match("引擎架构.cpp",      "yingqing",      hs::kFuzzyIn_Ing,  true,  "Fuzzy in=ing ON: yingqing -> 引擎");
+    check_match("引擎架构.cpp",      "yingqing",      0,                 false, "Fuzzy in=ing OFF: yingqing rejected");
+
+    check_match("文件.docx",         "wenjiang",      hs::kFuzzyIan_Iang,true,  "Fuzzy ian=iang ON: wenjiang -> 文件");
+    check_match("文件.docx",         "wenjiang",      0,                 false, "Fuzzy ian=iang OFF: wenjiang rejected on 文件.docx");
+    check_match("项目架构.pdf",      "xianmu",        hs::kFuzzyIan_Iang,true,  "Fuzzy ian=iang ON: xianmu -> 项目");
+    check_match("项目架构.pdf",      "xianmu",        0,                 false, "Fuzzy ian=iang OFF: xianmu rejected");
+
+    check_match("管理方案.doc",      "guangli",       hs::kFuzzyUan_Uang,true,  "Fuzzy uan=uang ON: guangli -> 管理");
+    check_match("管理方案.doc",      "guangli",       0,                 false, "Fuzzy uan=uang OFF: guangli rejected");
+    check_match("创建文档.txt",      "chuanjian",     hs::kFuzzyUan_Uang,true,  "Fuzzy uan=uang ON: chuanjian -> 创建");
+    check_match("创建文档.txt",      "chuanjian",     0,                 false, "Fuzzy uan=uang OFF: chuanjian rejected");
+
+    // 5. UTF-8 byte highlight spans (initial, full, fuzzy, mixed + multi-token!)
+    const auto sp_init = hs::find_pinyin_highlight_span("文件管理方案.docx", "wjgl");
+    HS_EXPECT(sp_init.start == 0 && sp_init.length == 12, "Initial highlight UTF-8 byte span (4 CJK chars = 12 bytes)");
+
+    const auto sp_full = hs::find_pinyin_highlight_span("文件管理方案.docx", "wenjianguanli");
+    HS_EXPECT(sp_full.start == 0 && sp_full.length == 12, "Full Pinyin highlight UTF-8 byte span (4 CJK chars = 12 bytes)");
+
+    const auto sp_fuzz = hs::find_pinyin_highlight_span("文件管理方案.docx", "wengjiang", hs::kFuzzyDefault);
+    HS_EXPECT(sp_fuzz.start == 0 && sp_fuzz.length == 6, "Fuzzy full Pinyin highlight span (文件 = 6 bytes)");
+
+    const auto sp_off = hs::find_pinyin_highlight_span("2026_文件管理.docx", "wenj");
+    HS_EXPECT(sp_off.start == 5 && sp_off.length == 6, "Mid-filename Pinyin highlight span (offset 5, 6 bytes)");
+
+    const auto hl_both = hs::QueryEngine::compute_highlights(
+        "文件管理方案.docx", { "wenjian", "docx" }, { "wenjian", "docx" }, false, true, hs::kFuzzyDefault);
+    HS_EXPECT(hl_both.size() == 2 && hl_both[0].start == 0 && hl_both[0].length == 6 &&
+              hl_both[1].start == 19 && hl_both[1].length == 4,
+              "Multi-token highlight marks BOTH Pinyin (文件) AND literal (docx)");
 }
 
 void test_ntfs_mft_parser() {
@@ -210,9 +340,39 @@ void test_database_query_and_persistence() {
     auto r1 = qe.execute("vulkan_renderer", opts, sort);
     HS_EXPECT(r1.entries.size() == 1, "find vulkan_renderer.cpp");
 
-    // 2. Chinese Pinyin initial search
+    // 2. Chinese Pinyin initial + full + fuzzy search + narrowing + toggle invalidation
     auto r_py = qe.execute("wjgl", opts, sort);
-    HS_EXPECT(r_py.entries.size() >= 1, "Pinyin search wjgl finds 文件管理方案.docx");
+    HS_EXPECT(r_py.entries.size() >= 1, "Pinyin initial search wjgl finds 文件管理方案.docx");
+
+    auto r_full = qe.execute("wenjianguanli", opts, sort);
+    HS_EXPECT(r_full.entries.size() >= 1, "Full Pinyin search wenjianguanli finds 文件管理方案.docx");
+
+    auto r_fuzzy_on = qe.execute("wengjiang", opts, sort);
+    HS_EXPECT(r_fuzzy_on.entries.size() >= 1, "Fuzzy Pinyin wengjiang finds 文件管理方案.docx with default fuzzy");
+
+    hs::SearchOptions opts_strict = opts;
+    opts_strict.fuzzy_pinyin = 0;
+    auto r_fuzzy_off = qe.execute("wengjiang", opts_strict, sort);
+    HS_EXPECT(r_fuzzy_off.entries.empty(), "Strict Pinyin (fuzzy=0) rejects wengjiang");
+
+    auto r_mix = qe.execute("cwbb_2026", opts, sort);
+    HS_EXPECT(r_mix.entries.size() >= 1, "Mixed Pinyin+ASCII cwbb_2026 finds 财务报表_2026.xlsx");
+
+    // Incremental narrowing on full Pinyin typing sequence
+    qe.invalidate_cache();
+    auto r_p1 = qe.execute("wen", opts, sort);
+    auto r_p2 = qe.execute("wenj", opts, sort);
+    auto r_p3 = qe.execute("wenjianguanli", opts, sort);
+    HS_EXPECT(r_p2.used_narrowing && r_p3.used_narrowing, "Full Pinyin typing uses narrowing cache");
+    HS_EXPECT(r_p3.entries.size() >= 1 && r_p3.entries.size() <= r_p2.entries.size() && r_p2.entries.size() <= r_p1.entries.size(),
+              "Full Pinyin narrowing is monotonic and finds 文件管理方案.docx");
+
+    // Toggling fuzzy_pinyin must invalidate narrowing cache!
+    qe.invalidate_cache();
+    (void)qe.execute("wengj", opts_strict, sort); // caches 0 entries for strict
+    auto r_toggle = qe.execute("wengjian", opts, sort); // fuzzy ON must NOT narrow from strict's 0 cache!
+    HS_EXPECT(!r_toggle.used_narrowing && r_toggle.entries.size() >= 1,
+              "Changing fuzzy_pinyin invalidates narrowing cache and finds 文件管理方案.docx");
 
     // 3. Extension filter + OR + NOT
     auto r_ext = qe.execute("ext:cpp;h vulkan !test", opts, sort);
@@ -261,8 +421,10 @@ void test_database_query_and_persistence() {
     HS_EXPECT(db2.live_file_count() == db.live_file_count(), "Loaded file count matches");
     hs::QueryEngine qe2(db2);
     auto r_py2 = qe2.execute("xmjg", opts, sort);
-    HS_EXPECT(r_py2.entries.size() >= 1, "Loaded DB retains Pinyin search (xmjg -> 项目架构设计.pdf)");
+    HS_EXPECT(r_py2.entries.size() >= 1, "Loaded v3 DB retains initial Pinyin (xmjg -> 项目架构设计.pdf)");
     HS_EXPECT(r_py2.used_arena_avx2, "Pinyin-enabled ASCII query engages Bloom+AVX2 fast path");
+    auto r_py2_full = qe2.execute("xianmujiagou", opts, sort);
+    HS_EXPECT(r_py2_full.entries.size() >= 1, "Loaded v3 DB retains fuzzy full Pinyin (xianmujiagou -> 项目架构设计.pdf)");
 
     // 8. VirtualAll parity (clean + after live delete, rename, USN create)
     {

@@ -74,6 +74,8 @@ AppSettings load_app_settings() {
     s.check_updates     = GetPrivateProfileIntW(L"General", L"CheckUpdates", 1, path.c_str()) != 0;
     s.minimize_to_tray  = GetPrivateProfileIntW(L"General", L"MinimizeToTray", 1, path.c_str()) != 0;
     s.default_pinyin    = GetPrivateProfileIntW(L"Search",  L"DefaultPinyin", 1, path.c_str()) != 0;
+    s.fuzzy_pinyin      = static_cast<u16>(GetPrivateProfileIntW(
+                              L"Search", L"FuzzyPinyin", static_cast<INT>(kFuzzyDefault), path.c_str())) & kFuzzyAll;
     s.show_preview_pane = GetPrivateProfileIntW(L"View",    L"ShowPreviewPane", 1, path.c_str()) != 0;
     s.auto_start        = is_auto_start_enabled();
     return s;
@@ -84,6 +86,8 @@ bool save_app_settings(const AppSettings& s) {
     WritePrivateProfileStringW(L"General", L"CheckUpdates",    s.check_updates ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"General", L"MinimizeToTray",  s.minimize_to_tray ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Search",  L"DefaultPinyin",   s.default_pinyin ? L"1" : L"0", path.c_str());
+    const std::wstring fuzzy_str = std::to_wstring(static_cast<unsigned int>(s.fuzzy_pinyin & kFuzzyAll));
+    WritePrivateProfileStringW(L"Search",  L"FuzzyPinyin",     fuzzy_str.c_str(), path.c_str());
     WritePrivateProfileStringW(L"View",    L"ShowPreviewPane", s.show_preview_pane ? L"1" : L"0", path.c_str());
     return set_auto_start_enabled(s.auto_start);
 }

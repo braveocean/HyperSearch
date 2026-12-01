@@ -2,6 +2,7 @@
 
 #include "core/types.h"
 #include "core/arena.h"
+#include "core/pinyin.h"
 #include "core/utf8.h"
 #include "core/simd_search.h"
 
@@ -376,132 +377,95 @@ private:
     u32                   count_ = 0;
 };
 
-// Sparse Pinyin Initials Index: stores ONLY entries containing CJK characters (~0.25% of entries!).
-// Saves ~168 MB on 29.3M-entry DBs and enables ~0.05 ms AVX2 Pinyin searches!
+// Ultra-Compact Sparse Pinyin Index (v3): stores ONLY (entry_id, u32 char_mask) for entries
+// containing CJK characters (~0.25% of entries = 0.56 MB on 29.3M-entry DBs, down from 3.4 MB!).
+// Zero string storage; supports full Pinyin, initial Pinyin, polyphones, and runtime-toggleable
+// fuzzy Pinyin via zero-false-negative FuzzyCharFilter prefiltering (~0.02 ms over 70K CJK entries).
 class PinyinIndex {
 public:
     void clear() {
-        arena_.clear();
         entry_ids_.clear();
-        offsets_.clear();
-        lengths_.clear();
+        char_masks_.clear();
         sorted_count_ = 0;
-        offsets_monotonic_ = true;
     }
 
     void shrink_to_fit() {
         entry_ids_.shrink_to_fit();
-        offsets_.shrink_to_fit();
-        lengths_.shrink_to_fit();
+        char_masks_.shrink_to_fit();
     }
 
     // Append entry in strictly increasing entry_id order (during bulk build / load)
-    void append_sorted(u32 entry_id, std::string_view py_initials) {
-        if (py_initials.empty()) return;
-        const u32 off = arena_.append(py_initials);
+    void append_sorted(u32 entry_id, u32 char_mask) {
+        if (char_mask == 0) return;
         entry_ids_.push_back(entry_id);
-        offsets_.push_back(off);
-        lengths_.push_back(static_cast<u16>(py_initials.size()));
+        char_masks_.push_back(char_mask);
         sorted_count_ = static_cast<u32>(entry_ids_.size());
     }
 
-    // Append/update entry dynamically (live USN / rename)
-    void set_dynamic(u32 entry_id, std::string_view py_initials) {
-        // Empty string clears any previous pinyin entry for entry_id
-        const u32 off = py_initials.empty() ? 0u : arena_.append(py_initials);
-        const u16 len = static_cast<u16>(py_initials.size());
-        // Check if already in unsorted tail
+    // Append/update entry dynamically (live USN / rename). char_mask == 0 clears previous entry.
+    void set_dynamic(u32 entry_id, u32 char_mask) {
         for (size_t i = sorted_count_; i < entry_ids_.size(); ++i) {
             if (entry_ids_[i] == entry_id) {
-                offsets_[i] = off;
-                lengths_[i] = len;
-                offsets_monotonic_ = false;
+                char_masks_[i] = char_mask;
                 return;
             }
         }
-        // If strictly greater than last sorted and tail is empty, keep sorted!
         if (entry_ids_.size() == sorted_count_ &&
             (sorted_count_ == 0 || entry_id > entry_ids_.back())) {
-            if (len > 0) {
+            if (char_mask != 0) {
                 entry_ids_.push_back(entry_id);
-                offsets_.push_back(off);
-                lengths_.push_back(len);
+                char_masks_.push_back(char_mask);
                 sorted_count_ = static_cast<u32>(entry_ids_.size());
             }
             return;
         }
-        // Update sorted slot in-place if present
         auto it = std::lower_bound(entry_ids_.begin(), entry_ids_.begin() + sorted_count_, entry_id);
         if (it != entry_ids_.begin() + sorted_count_ && *it == entry_id) {
             const size_t pos = static_cast<size_t>(it - entry_ids_.begin());
-            offsets_[pos] = off;
-            lengths_[pos] = len;
-            offsets_monotonic_ = false;
+            char_masks_[pos] = char_mask;
             return;
         }
-        if (len > 0) {
+        if (char_mask != 0) {
             entry_ids_.push_back(entry_id);
-            offsets_.push_back(off);
-            lengths_.push_back(len);
+            char_masks_.push_back(char_mask);
         }
     }
 
-    [[nodiscard]] std::string_view find(u32 entry_id) const noexcept {
-        if (entry_ids_.empty()) return {};
-        // Check dynamic tail first (most recent override)
+    [[nodiscard]] u32 find_mask(u32 entry_id) const noexcept {
+        if (entry_ids_.empty()) return 0u;
         for (size_t i = entry_ids_.size(); i-- > sorted_count_;) {
-            if (entry_ids_[i] == entry_id) {
-                return lengths_[i] ? arena_.get(offsets_[i], lengths_[i]) : std::string_view{};
-            }
+            if (entry_ids_[i] == entry_id) return char_masks_[i];
         }
-        if (sorted_count_ == 0) return {};
+        if (sorted_count_ == 0) return 0u;
         auto it = std::lower_bound(entry_ids_.begin(), entry_ids_.begin() + sorted_count_, entry_id);
         if (it != entry_ids_.begin() + sorted_count_ && *it == entry_id) {
-            const size_t pos = static_cast<size_t>(it - entry_ids_.begin());
-            return lengths_[pos] ? arena_.get(offsets_[pos], lengths_[pos]) : std::string_view{};
+            return char_masks_[static_cast<size_t>(it - entry_ids_.begin())];
         }
-        return {};
+        return 0u;
     }
 
-    // Ultra-fast AVX2 stream scan over the compact CJK-only pinyin arena!
-    // Invokes `on_hit(u32 entry_id)` for every entry whose pinyin initials contain `needle_lower`.
+    // Ultra-fast L2-cache bitmask scan over CJK-only entries (~0.02 ms for 70K entries!).
+    // Invokes `on_hit(u32 entry_id)` for every entry passing `filter` (zero false negatives).
     template <typename Fn>
-    void search_substr_avx2(std::string_view needle_lower, Fn&& on_hit) const {
-        if (entry_ids_.empty() || needle_lower.empty()) return;
-        const size_t total = entry_ids_.size();
-        // Fast path: when arena is small or monotonic, direct AVX2 scan over contiguous arena!
-        // Because dynamic edits can append out-of-order offsets to arena, when sorted_count_ == total
-        // and offsets are monotonic (99.9% of time), use contiguous AVX2 arena stream + upper_bound!
-        if (offsets_monotonic_ && sorted_count_ == total && arena_.size_bytes() > needle_lower.size()) {
-            const char* base = arena_.data();
-            const size_t nbytes = arena_.size_bytes();
-            size_t pos = 1; // skip leading '\0'
-            u32 last_k = kInvalidId;
-            while (pos + needle_lower.size() <= nbytes) {
-                const size_t rel = find_case_simd(std::string_view(base + pos, nbytes - pos), needle_lower);
-                if (rel == std::string_view::npos) break;
-                const size_t abs_pos = pos + rel;
-                // Map arena byte offset -> entry index via O(log K) upper_bound on monotonic offsets_
-                auto it = std::upper_bound(offsets_.begin(), offsets_.end(), static_cast<u32>(abs_pos));
-                if (it != offsets_.begin()) {
-                    const u32 k = static_cast<u32>((it - offsets_.begin()) - 1);
-                    if (k != last_k && abs_pos < static_cast<size_t>(offsets_[k]) + lengths_[k]) {
-                        last_k = k;
-                        on_hit(entry_ids_[k]);
-                        pos = static_cast<size_t>(offsets_[k]) + lengths_[k] + 1;
-                        continue;
-                    }
+    void for_each_candidate(const FuzzyCharFilter& filter, Fn&& on_hit) const {
+        const size_t n = entry_ids_.size();
+        if (n == 0) return;
+        const u32* ids   = entry_ids_.data();
+        const u32* masks = char_masks_.data();
+        if (filter.any_count == 0) {
+            const u32 req = filter.exact_req_mask;
+            for (size_t k = 0; k < n; ++k) {
+                const u32 m = masks[k];
+                if (m != 0 && (m & req) == req) {
+                    on_hit(ids[k]);
                 }
-                pos = abs_pos + 1;
             }
-            return;
-        }
-
-        // General fallback (after dynamic live CJK renames)
-        for (size_t k = 0; k < total; ++k) {
-            if (lengths_[k] == 0) continue;
-            if (contains_case_simd(arena_.get(offsets_[k], lengths_[k]), needle_lower)) {
-                on_hit(entry_ids_[k]);
+        } else {
+            for (size_t k = 0; k < n; ++k) {
+                const u32 m = masks[k];
+                if (m != 0 && filter.passes(m)) {
+                    on_hit(ids[k]);
+                }
             }
         }
     }
@@ -509,32 +473,20 @@ public:
     [[nodiscard]] u32 count() const noexcept { return static_cast<u32>(entry_ids_.size()); }
     [[nodiscard]] bool empty() const noexcept { return entry_ids_.empty(); }
     [[nodiscard]] size_t memory_bytes() const noexcept {
-        return arena_.capacity_bytes() +
-               entry_ids_.capacity() * sizeof(u32) +
-               offsets_.capacity() * sizeof(u32) +
-               lengths_.capacity() * sizeof(u16);
+        return entry_ids_.capacity() * sizeof(u32) +
+               char_masks_.capacity() * sizeof(u32);
     }
 
-    StringArena&      arena_mut() noexcept { return arena_; }
     std::vector<u32>& entry_ids_mut() noexcept { return entry_ids_; }
-    std::vector<u32>& offsets_mut() noexcept { return offsets_; }
-    std::vector<u16>& lengths_mut() noexcept { return lengths_; }
-    const StringArena&      arena() const noexcept { return arena_; }
+    std::vector<u32>& char_masks_mut() noexcept { return char_masks_; }
     const std::vector<u32>& entry_ids() const noexcept { return entry_ids_; }
-    const std::vector<u32>& offsets() const noexcept { return offsets_; }
-    const std::vector<u16>& lengths() const noexcept { return lengths_; }
-    void set_sorted_count(u32 c, bool monotonic = true) noexcept {
-        sorted_count_ = c;
-        offsets_monotonic_ = monotonic;
-    }
+    const std::vector<u32>& char_masks() const noexcept { return char_masks_; }
+    void set_sorted_count(u32 c) noexcept { sorted_count_ = c; }
 
 private:
-    StringArena      arena_;
     std::vector<u32> entry_ids_;
-    std::vector<u32> offsets_;
-    std::vector<u16> lengths_;
+    std::vector<u32> char_masks_;
     u32              sorted_count_ = 0;
-    bool             offsets_monotonic_ = true;
 };
 
 } // namespace hs

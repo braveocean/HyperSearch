@@ -1,6 +1,6 @@
 # HyperSearch
 
-> 极致性能的 Windows 全盘文件实时搜索引擎（对标 [voidtools Everything](https://www.voidtools.com/zh-cn/)），基于 **Modern C++23 + 纯 Win32 API + AVX2 SIMD** 零重型依赖打造，内置 **GitHub Releases 自动更新** 与 **中文拼音首字母搜索**。
+> 极致性能的 Windows 全盘文件实时搜索引擎（对标 [voidtools Everything](https://www.voidtools.com/zh-cn/)），基于 **Modern C++23 + 纯 Win32 API + AVX2 SIMD** 零重型依赖打造，内置 **GitHub Releases 自动更新** 与 **中文全拼 / 首字母简拼 / 输入法级模糊拼音搜索**。
 
 ## 核心特性
 
@@ -12,15 +12,17 @@
   - NTFS 卷使用 `FSCTL_READ_USN_JOURNAL` 阻塞监听（空闲 0% CPU），重启后直接加载本地 Front-Coding 压缩快照 `hypersearch.db` 并重放离线 USN 增量，无需全盘重扫。
   - 非管理员/非 NTFS 自动切换 `ReadDirectoryChangesW` 实时监控。
 - **极致压缩 SoA 内存数据库 + AVX2 VPTEST Bloom256 检索引擎**
-  - 目录表与文件表物理分离，采用 **16 项块前缀压缩 `BlockNameArena`** + **256-bit Bigram Bloom**（单条硬件 AVX2 `VPTEST` 跳过 **99.8%–99.98%** 无关块）+ **稀疏 `PinyinIndex`**（仅占 0.25% CJK 条目内存）+ 紧凑 `u32/u16` 元数据列（含 >4GB 溢出映射），实测 **2,931 万文件仅占 ~910 MB RAM（~32 B/条目）**。
+  - 目录表与文件表物理分离，采用 **16 项块前缀压缩 `BlockNameArena`** + **256-bit Bigram Bloom**（单条硬件 AVX2 `VPTEST` 跳过 **99.8%–99.98%** 无关块）+ **超紧凑位图 `PinyinIndex`**（2,931 万条目仅占 0.56 MB 内存）+ 紧凑 `u32/u16` 元数据列（含 >4GB 溢出映射），实测 **2,931 万文件仅占 ~906 MB RAM（~32 B/条目）**。
   - 不可变排序 Base + 轻量 Delta 尾增量架构 + **零拷贝虚拟视图 (`VirtualAll`)**（3,000 万文件开窗瞬时 0.01 ms、0 MB 结果集分配）+ 懒加载 32-bit 并行基数排序 + 增量窄化缓存 + 原子代数无锁查询取消。
-  - **v2 零解码快照持久化**：磁盘直接顺序 `ReadFile`/`WriteFile` 加载 2,931 万条索引仅 **~250 ms**（并自动无缝迁移旧版 v1 `.db` 快照）。
-- **完整 Everything 搜索语法 & 原生拼音**
+  - **v3 零解码快照持久化**：磁盘直接顺序 `ReadFile`/`WriteFile` 加载 2,931 万条索引仅 **~250 ms**（并自动无缝升级旧版 v1 / v2 `.db` 快照，无需全盘重扫）。
+- **完整 Everything 搜索语法 & 原生全拼 / 简拼 / 模糊拼音**
   - 逻辑与分组：空格 (`AND`)、`|` (`OR`)、`!` (`NOT`)、`"..."` 精确短语、通配符 `*` `?`
   - 修饰符：`case:`、`nocase:`、`ww:`、`path:`、`exact:`/`wfn:`、`file:`、`folder:`、`regex:`、`pinyin:`/`nopy:`
   - 函数与宏：`ext:`、`size:`、`dm:`、`dc:`、`attrib:`、`len:`、`depth:`/`parents:`、`parent:`、`empty:`、`dupe:`、`sizedupe:`、`content:`、`audio:`、`video:`、`pic:`、`doc:`、`zip:`、`exe:`、`code:`
   - 无回溯线性时间 **Thompson NFA 正则引擎**（自动提取 AVX2 强制字面量预筛，杜绝正则回溯卡死）
-  - **中文拼音首字母匹配与高亮**（如输入 `wjgl` 命中并高亮 `文件管理方案.docx`）
+  - **完整 20,902 汉字全拼 + 首字母简拼 + 常用多音字 + 输入法级模糊拼音与高亮**：
+    - 同时支持全拼（`wenjianguanli`）、首字母简拼（`wjgl`）、混合与逐字前缀（`wenj`、`wjguanli`、`cwbb_2026`）、常用多音字（`chongmingming` / `zhongyao`、`yinhang` / `yunxing`、`miyue` / `miyao` 等）与 `ü` 等价（`luse` / `lvse`）
+    - `工具 -> 选项` 内置 12 项输入法级模糊拼音开关（默认开启 `z=zh`、`c=ch`、`s=sh`、`an=ang`、`en=eng`、`in=ing`、`ian=iang`、`uan=uang`；可选 `g=k`、`h=f`、`n=l`、`r=l`），修改后立即生效且无需重建索引
 - **纯 Win32 高刷原生桌面端**
   - `LVS_OWNERDATA` 虚拟列表 + `NM_CUSTOMDRAW` 关键词/拼音高亮 + 异步系统图标 LRU 缓存
   - 自动跟随 Windows 11 深色/浅色主题、Per-Monitor V2 HiDPI、全局热键 `Alt+Space`、系统托盘

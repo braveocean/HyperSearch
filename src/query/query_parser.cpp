@@ -231,12 +231,14 @@ bool parse_u64_range(std::string_view expr, u64& min_v, u64& max_v, bool is_size
     return false;
 }
 
-bool is_ascii_alpha_only(std::string_view s) noexcept {
-    if (s.empty()) return false;
+bool is_pinyin_query_eligible(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 64) return false;
+    bool has_alpha = false;
     for (char c : s) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+        if (static_cast<u8>(c) >= 0x80u) return false;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) has_alpha = true;
     }
-    return true;
+    return has_alpha;
 }
 
 std::vector<std::string> tokenize(std::string_view raw) {
@@ -520,7 +522,7 @@ void add_token_terms(std::string tok, const SearchOptions& opts,
     }
 
     t.kind = TermKind::Substring;
-    t.allow_pinyin = local_pinyin && !local_case && !local_word && is_ascii_alpha_only(tok);
+    t.allow_pinyin = local_pinyin && !local_case && !local_word && is_pinyin_query_eligible(tok);
     if (!neg) {
         pq.highlight_literals.push_back(tok);
         if (t.allow_pinyin) pq.highlight_pinyins.push_back(t.text_lower);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.h"
+#include "core/pinyin.h"
 #include "query/regex_engine.h"
 #include <memory>
 #include <string>
@@ -22,12 +23,13 @@ enum class QuickFilter : u8 {
 };
 
 struct SearchOptions {
-    bool        match_case  = false;
-    bool        match_word  = false;
-    bool        match_path  = false;
-    bool        use_regex   = false;
-    bool        use_pinyin  = true;
-    QuickFilter filter      = QuickFilter::All;
+    bool        match_case   = false;
+    bool        match_word   = false;
+    bool        match_path   = false;
+    bool        use_regex    = false;
+    bool        use_pinyin   = true;
+    u16         fuzzy_pinyin = kFuzzyDefault;
+    QuickFilter filter       = QuickFilter::All;
 };
 
 enum class TermKind : u8 {

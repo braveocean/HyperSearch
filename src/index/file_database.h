@@ -136,8 +136,8 @@ struct DirTable {
         return it != frn_overflow.end() ? it->second : 0ULL;
     }
 
-    [[nodiscard]] inline std::string_view pinyin_sv(u32 i) const noexcept {
-        return pinyin.find(i);
+    [[nodiscard]] inline u32 pinyin_mask(u32 i) const noexcept {
+        return pinyin.find_mask(i);
     }
 
     void mark_dead(u32 i);
@@ -260,8 +260,8 @@ struct FileTable {
         return it != frn_overflow.end() ? it->second : 0ULL;
     }
 
-    [[nodiscard]] inline std::string_view pinyin_sv(u32 i) const noexcept {
-        return pinyin.find(i);
+    [[nodiscard]] inline u32 pinyin_mask(u32 i) const noexcept {
+        return pinyin.find_mask(i);
     }
 
     void mark_dead(u32 i);
@@ -345,7 +345,7 @@ public:
     [[nodiscard]] std::string_view get_name_buf(EntryRef ref, char* buf, size_t cap) const noexcept;
     void get_name(EntryRef ref, std::string& out) const;
     [[nodiscard]] std::string get_name_str(EntryRef ref) const;
-    [[nodiscard]] std::string_view get_pinyin(EntryRef ref) const noexcept;
+    [[nodiscard]] u32 get_pinyin_mask(EntryRef ref) const noexcept;
     [[nodiscard]] u32 get_parent_dir(EntryRef ref) const noexcept;
     [[nodiscard]] u64 get_size(EntryRef ref) const noexcept;
     [[nodiscard]] u64 get_mtime(EntryRef ref) const noexcept;

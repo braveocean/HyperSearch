@@ -154,7 +154,8 @@ MainWindow::~MainWindow() {
 bool MainWindow::create(HINSTANCE hinst, int show_cmd, bool start_minimized) {
     hinst_ = hinst;
     settings_ = load_app_settings();
-    search_opts_.use_pinyin = settings_.default_pinyin;
+    search_opts_.use_pinyin   = settings_.default_pinyin;
+    search_opts_.fuzzy_pinyin = settings_.fuzzy_pinyin;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -248,7 +249,7 @@ void MainWindow::create_menus() {
     AppendMenuW(mSearch, MF_STRING, kCmdSearchPath,   L"匹配完整路径 (\\)\tCtrl+U");
     AppendMenuW(mSearch, MF_STRING, kCmdSearchRegex,  L"正则表达式 (.*)\tCtrl+R");
     AppendMenuW(mSearch, MF_STRING | (settings_.default_pinyin ? MF_CHECKED : MF_UNCHECKED),
-                kCmdSearchPinyin, L"中文拼音首字母匹配 (拼)");
+                kCmdSearchPinyin, L"中文拼音搜索 · 简拼/全拼/模糊音 (拼)");
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mSearch), L"搜索(&S)");
 
     HMENU mBm = CreatePopupMenu();
@@ -283,7 +284,7 @@ void MainWindow::create_controls() {
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
         0, 0, 400, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdEditSearch)), hinst_, nullptr);
     SendMessageW(edit_search_, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(L"瞬间搜索全盘文件… 支持 空格(与) |(或) !(非) ext: size: dm: folder: regex: 拼音首字母"));
+                 reinterpret_cast<LPARAM>(L"瞬间搜索全盘文件… 支持 空格(与) |(或) !(非) ext: size: dm: folder: regex: 拼音(全拼/简拼/模糊音)"));
     SetWindowSubclass(edit_search_, search_edit_proc, 1, reinterpret_cast<DWORD_PTR>(this));
 
     auto make_toggle = [&](int id, const wchar_t* text, bool checked) -> HWND {
@@ -498,8 +499,8 @@ void MainWindow::start_indexing(bool force_rebuild) {
         const std::wstring db_path = DbPersistence::default_db_path();
 
         bool loaded_from_db = false;
-        bool migrated_v1 = false;
-        if (!force_rebuild && DbPersistence::load(db_, db_path, &migrated_v1)) {
+        bool migrated_db = false;
+        if (!force_rebuild && DbPersistence::load(db_, db_path, &migrated_db)) {
             // Attempt USN offline delta catch-up for every NTFS volume
             bool all_ok = true;
             std::vector<VolumeInfo> vols = db_.volumes();
@@ -522,8 +523,8 @@ void MainWindow::start_indexing(bool force_rebuild) {
                 for (const auto& v : db_.volumes()) {
                     if (v.used_raw_mft) used_raw_mft_ = true;
                 }
-                // Compact before unlocking UI if migrated from unsorted v1 so background v2 save only takes shared_lock!
-                if (migrated_v1 && db_.needs_compaction()) {
+                // Compact before unlocking UI if migrated from unsorted v1 so background v3 save only takes shared_lock!
+                if (migrated_db && db_.needs_compaction()) {
                     db_.compact();
                 }
             }
@@ -585,8 +586,8 @@ void MainWindow::start_indexing(bool force_rebuild) {
             });
             PostMessageW(hwnd_, WM_INDEX_READY, loaded_from_db ? 1 : 0, 0);
 
-            // Upgrade legacy v1 snapshot to zero-decode v2 format asynchronously (shared_lock only -> zero UI stall!)
-            if (migrated_v1 && loaded_from_db && !shutting_down_.load()) {
+            // Upgrade legacy v1/v2 snapshot to zero-decode v3 format asynchronously (shared_lock only -> zero UI stall!)
+            if (migrated_db && loaded_from_db && !shutting_down_.load()) {
                 DbPersistence::save(db_, db_path);
             }
         }
@@ -876,7 +877,7 @@ LRESULT MainWindow::on_listview_customdraw(NMLVCUSTOMDRAW* cd) {
 
                 const auto spans = QueryEngine::compute_highlights(
                     name_sv, displayed_.highlight_literals, displayed_.highlight_pinyins,
-                    search_opts_.match_case, search_opts_.use_pinyin);
+                    search_opts_.match_case, search_opts_.use_pinyin, search_opts_.fuzzy_pinyin);
                 if (spans.empty()) return CDRF_DODEFAULT;
 
                 HDC hdc = cd->nmcd.hdc;
@@ -1163,9 +1164,18 @@ void MainWindow::open_options_dialog() {
                 preview_pane_.update_selection(db_, get_selected_entries());
             }
         }
+        bool pinyin_changed = false;
         if (search_opts_.use_pinyin != settings_.default_pinyin) {
             search_opts_.use_pinyin = settings_.default_pinyin;
             update_toggle_styles();
+            pinyin_changed = true;
+        }
+        if (search_opts_.fuzzy_pinyin != settings_.fuzzy_pinyin) {
+            search_opts_.fuzzy_pinyin = settings_.fuzzy_pinyin;
+            pinyin_changed = true;
+        }
+        if (pinyin_changed) {
+            query_engine_->invalidate_cache();
             schedule_query();
         }
     }
@@ -1332,7 +1342,7 @@ void MainWindow::on_command(int id, int code) {
                 L"极致性能 Windows 文件搜索引擎 (C++23 / Pure Win32)\n\n"
                 L"核心引擎特性:\n"
                 L"• Raw NTFS $MFT 顺序大块解析 + USN Journal 实时零丢增量\n"
-                L"• 16 项块前缀压缩 NameArena + 256-bit Bigram Bloom + 稀疏拼音索引\n"
+                L"• 16 项块前缀压缩 NameArena + 256-bit Bigram Bloom + 稀疏全拼/简拼/模糊拼音索引\n"
                 L"• " + std::wstring(cpu.has_avx2 ? L"AVX2 矢量化 Bloom/子串加速" : L"SSE4.2/标量模式") + L" + 虚拟零拷贝视图 + 增量窄化缓存\n"
                 L"• 并行 32-bit 基数排序 + 无回溯 Thompson NFA 正则\n"
                 L"• GitHub Releases 自动更新与 SHA-256 校验\n\n"

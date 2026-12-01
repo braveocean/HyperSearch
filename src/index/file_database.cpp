@@ -445,8 +445,8 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
         for (u32 i = 0; i < count; ++i) {
             const std::string_view nm = get_name(i);
             b.append(nm);
-            if (contains_cjk_utf8(nm)) {
-                out_pinyin.append_sorted(i, extract_pinyin_initials(nm));
+            if (const u32 mask = compute_pinyin_char_mask(nm); mask != 0) {
+                out_pinyin.append_sorted(i, mask);
             }
         }
         b.finish(out_arena);
@@ -457,7 +457,7 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
 
     struct PyChunk {
         std::vector<u32> ids;
-        std::vector<std::string> strings;
+        std::vector<u32> masks;
     };
 
     std::vector<BlockNameArena::Builder> builders(nthreads);
@@ -477,9 +477,9 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
             for (u32 i = i0; i < i1; ++i) {
                 const std::string_view nm = get_name(i);
                 bld.append(nm);
-                if (contains_cjk_utf8(nm)) {
+                if (const u32 mask = compute_pinyin_char_mask(nm); mask != 0) {
                     pyc.ids.push_back(i);
-                    pyc.strings.push_back(extract_pinyin_initials(nm));
+                    pyc.masks.push_back(mask);
                 }
             }
         }
@@ -490,10 +490,10 @@ void build_block_arena_and_pinyin_parallel(u32 count, NameGetter&& get_name,
 
     for (auto& pyc : py_chunks) {
         for (size_t k = 0; k < pyc.ids.size(); ++k) {
-            out_pinyin.append_sorted(pyc.ids[k], pyc.strings[k]);
+            out_pinyin.append_sorted(pyc.ids[k], pyc.masks[k]);
         }
         std::vector<u32>().swap(pyc.ids);
-        std::vector<std::string>().swap(pyc.strings);
+        std::vector<u32>().swap(pyc.masks);
     }
     out_pinyin.shrink_to_fit();
 }
@@ -1092,8 +1092,8 @@ void FileDatabase::compact() {
         for (u32 ni = 0; ni < new_nd; ++ni) {
             dirs_.get_name(dir_order[ni], nm);
             b.append(nm);
-            if (contains_cjk_utf8(nm)) {
-                new_dirs.pinyin.append_sorted(ni, extract_pinyin_initials(nm));
+            if (const u32 mask = compute_pinyin_char_mask(nm); mask != 0) {
+                new_dirs.pinyin.append_sorted(ni, mask);
             }
         }
         b.finish(new_dirs.base_names);
@@ -1630,8 +1630,8 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
         }
         dirs_.delta_name_off.push_back(dirs_.delta_names.append(name));
         dirs_.delta_name_len.push_back(static_cast<u16>(name.size()));
-        if (contains_cjk_utf8(name)) {
-            dirs_.pinyin.set_dynamic(idx, extract_pinyin_initials(name));
+        if (const u32 mask = compute_pinyin_char_mask(name); mask != 0) {
+            dirs_.pinyin.set_dynamic(idx, mask);
         }
         dirs_.parent_dir.push_back(pdir);
         const u32 mt32 = pack_filetime32(mt);
@@ -1663,8 +1663,8 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
         }
         files_.delta_name_off.push_back(files_.delta_names.append(name));
         files_.delta_name_len.push_back(static_cast<u16>(name.size()));
-        if (contains_cjk_utf8(name)) {
-            files_.pinyin.set_dynamic(idx, extract_pinyin_initials(name));
+        if (const u32 mask = compute_pinyin_char_mask(name); mask != 0) {
+            files_.pinyin.set_dynamic(idx, mask);
         }
         files_.parent_dir.push_back(pdir);
         files_.ext_id.push_back(exts_.intern(extract_ext(name)));
@@ -1802,7 +1802,7 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
                         dirs_.delta_name_len[di] = len;
                     }
                     dirs_.parent_dir[i] = pdir;
-                    dirs_.pinyin.set_dynamic(i, contains_cjk_utf8(ev.name) ? extract_pinyin_initials(ev.name) : std::string{});
+                    dirs_.pinyin.set_dynamic(i, compute_pinyin_char_mask(ev.name));
                 } else {
                     const u32 i = ref.index();
                     const u32 off = files_.delta_names.append(ev.name);
@@ -1816,7 +1816,7 @@ u32 FileDatabase::apply_changes(const std::vector<FsChangeEvent>& batch, u8 vol_
                     }
                     files_.parent_dir[i] = pdir;
                     files_.ext_id[i]     = exts_.intern(extract_ext(ev.name));
-                    files_.pinyin.set_dynamic(i, contains_cjk_utf8(ev.name) ? extract_pinyin_initials(ev.name) : std::string{});
+                    files_.pinyin.set_dynamic(i, compute_pinyin_char_mask(ev.name));
                 }
                 ++applied;
             } else if (ev.kind == FsChangeKind::Modify && !ref.is_dir()) {
@@ -1869,7 +1869,7 @@ bool FileDatabase::update_entry_name(EntryRef ref, std::string_view new_name) {
             dirs_.delta_name_off[di] = off;
             dirs_.delta_name_len[di] = len;
         }
-        dirs_.pinyin.set_dynamic(i, contains_cjk_utf8(new_name) ? extract_pinyin_initials(new_name) : std::string{});
+        dirs_.pinyin.set_dynamic(i, compute_pinyin_char_mask(new_name));
     } else {
         const u32 i = ref.index();
         if (i >= files_.size()) return false;
@@ -1883,7 +1883,7 @@ bool FileDatabase::update_entry_name(EntryRef ref, std::string_view new_name) {
             files_.delta_name_len[di] = len;
         }
         files_.ext_id[i] = exts_.intern(extract_ext(new_name));
-        files_.pinyin.set_dynamic(i, contains_cjk_utf8(new_name) ? extract_pinyin_initials(new_name) : std::string{});
+        files_.pinyin.set_dynamic(i, compute_pinyin_char_mask(new_name));
     }
     mutation_epoch_.fetch_add(1, std::memory_order_release);
     return true;
@@ -1976,8 +1976,8 @@ std::string FileDatabase::get_name_str(EntryRef ref) const {
     return s;
 }
 
-std::string_view FileDatabase::get_pinyin(EntryRef ref) const noexcept {
-    return ref.is_dir() ? dirs_.pinyin_sv(ref.index()) : files_.pinyin_sv(ref.index());
+u32 FileDatabase::get_pinyin_mask(EntryRef ref) const noexcept {
+    return ref.is_dir() ? dirs_.pinyin_mask(ref.index()) : files_.pinyin_mask(ref.index());
 }
 
 u32 FileDatabase::get_parent_dir(EntryRef ref) const noexcept {

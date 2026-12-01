@@ -118,6 +118,24 @@ public:
         return true;
     }
 
+    bool skip_bytes(size_t n) {
+        if (n == 0) return true;
+        if (n > remaining_) return false;
+        remaining_ -= n;
+        if (buf_pos_ < buf_len_) {
+            const size_t avail = buf_len_ - buf_pos_;
+            if (n <= avail) {
+                buf_pos_ += n;
+                return true;
+            }
+            n -= avail;
+            buf_pos_ = buf_len_;
+        }
+        LARGE_INTEGER dist{};
+        dist.QuadPart = static_cast<LONGLONG>(n);
+        return SetFilePointerEx(h_, dist, nullptr, FILE_CURRENT) != 0;
+    }
+
     template <typename T>
     bool read_pod(T& v) {
         return read_bytes(&v, sizeof(T));
@@ -242,36 +260,75 @@ bool read_block_arena(FileSeqReader& r, u32 entry_count, BlockNameArena& ba) {
     return true;
 }
 
-void write_pinyin_index(BinWriter& w, const PinyinIndex& py) {
+void write_pinyin_index_v3(BinWriter& w, const PinyinIndex& py) {
     const u32 cnt = py.count();
-    const u32 arena_sz = static_cast<u32>(py.arena().size_bytes());
     w.write_pod(cnt);
-    w.write_pod(arena_sz);
-    if (arena_sz > 0) w.write_bytes(py.arena().data(), arena_sz);
     if (cnt > 0) {
         w.write_bytes(py.entry_ids().data(), cnt * sizeof(u32));
-        w.write_bytes(py.offsets().data(), cnt * sizeof(u32));
-        w.write_bytes(py.lengths().data(), cnt * sizeof(u16));
+        w.write_bytes(py.char_masks().data(), cnt * sizeof(u32));
     }
 }
 
-bool read_pinyin_index(FileSeqReader& r, PinyinIndex& py) {
+bool read_pinyin_index_v3(FileSeqReader& r, PinyinIndex& py) {
+    py.clear();
+    u32 cnt = 0;
+    if (!r.read_pod(cnt)) return false;
+    if (cnt > 0) {
+        py.entry_ids_mut().resize(cnt);
+        py.char_masks_mut().resize(cnt);
+        if (!r.read_bytes(py.entry_ids_mut().data(), cnt * sizeof(u32))) return false;
+        if (!r.read_bytes(py.char_masks_mut().data(), cnt * sizeof(u32))) return false;
+    }
+    py.set_sorted_count(cnt);
+    return true;
+}
+
+bool read_pinyin_index_v2_upgrade(FileSeqReader& r, const BlockNameArena& base_names, PinyinIndex& py) {
     py.clear();
     u32 cnt = 0, arena_sz = 0;
     if (!r.read_pod(cnt) || !r.read_pod(arena_sz)) return false;
-    if (arena_sz > 0) {
-        py.arena_mut().resize_raw(arena_sz);
-        if (!r.read_bytes(py.arena_mut().mutable_data(), arena_sz)) return false;
+    if (arena_sz > 0 && !r.skip_bytes(arena_sz)) return false;
+    if (cnt == 0) return true;
+
+    std::vector<u32> ids(cnt);
+    if (!r.read_bytes(ids.data(), cnt * sizeof(u32))) return false;
+    const size_t skip_meta = static_cast<size_t>(cnt) * (sizeof(u32) + sizeof(u16));
+    if (!r.skip_bytes(skip_meta)) return false;
+
+    std::vector<u32> masks(cnt, 0u);
+    auto& pool = ThreadPool::global();
+    const u32 nthreads = (cnt >= 4096) ? pool.thread_count() : 1u;
+    if (nthreads > 1) {
+        pool.parallel_for(cnt, 1024, [&](u32, size_t b, size_t e) {
+            char buf[1024];
+            for (size_t k = b; k < e; ++k) {
+                const u32 id = ids[k];
+                if (id < base_names.entry_count()) {
+                    masks[k] = compute_pinyin_char_mask(base_names.get_entry_buf(id, buf, sizeof(buf)));
+                }
+            }
+        });
+    } else {
+        char buf[1024];
+        for (u32 k = 0; k < cnt; ++k) {
+            const u32 id = ids[k];
+            if (id < base_names.entry_count()) {
+                masks[k] = compute_pinyin_char_mask(base_names.get_entry_buf(id, buf, sizeof(buf)));
+            }
+        }
     }
-    if (cnt > 0) {
-        py.entry_ids_mut().resize(cnt);
-        py.offsets_mut().resize(cnt);
-        py.lengths_mut().resize(cnt);
-        if (!r.read_bytes(py.entry_ids_mut().data(), cnt * sizeof(u32))) return false;
-        if (!r.read_bytes(py.offsets_mut().data(), cnt * sizeof(u32))) return false;
-        if (!r.read_bytes(py.lengths_mut().data(), cnt * sizeof(u16))) return false;
+
+    auto& out_ids = py.entry_ids_mut();
+    auto& out_masks = py.char_masks_mut();
+    out_ids.reserve(cnt);
+    out_masks.reserve(cnt);
+    for (u32 k = 0; k < cnt; ++k) {
+        if (masks[k] != 0) {
+            out_ids.push_back(ids[k]);
+            out_masks.push_back(masks[k]);
+        }
     }
-    py.set_sorted_count(cnt, true);
+    py.set_sorted_count(static_cast<u32>(out_ids.size()));
     return true;
 }
 
@@ -361,8 +418,8 @@ bool load_v1_migrated(HANDLE h, u64 file_size, FileDatabase& db) {
                 delta_off.push_back(delta_out.append(cur));
                 delta_len.push_back(static_cast<u16>(cur.size()));
             }
-            if (contains_cjk_utf8(cur)) {
-                py_out.append_sorted(i, extract_pinyin_initials(cur));
+            if (const u32 mask = compute_pinyin_char_mask(cur); mask != 0) {
+                py_out.append_sorted(i, mask);
             }
             prev.swap(cur);
         }
@@ -580,7 +637,7 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
 
         // DirTable (zero-decode direct write)
         write_block_arena(w, dirs.base_names);
-        write_pinyin_index(w, dirs.pinyin);
+        write_pinyin_index_v3(w, dirs.pinyin);
         if (hdr.dir_count > 0) {
             w.write_bytes(dirs.parent_dir.data(), hdr.dir_count * sizeof(u32));
             w.write_bytes(dirs.mtime32.data(),    hdr.dir_count * sizeof(u32));
@@ -596,7 +653,7 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
 
         // FileTable (zero-decode direct write)
         write_block_arena(w, files.base_names);
-        write_pinyin_index(w, files.pinyin);
+        write_pinyin_index_v3(w, files.pinyin);
         if (hdr.file_count > 0) {
             w.write_bytes(files.parent_dir.data(), hdr.file_count * sizeof(u32));
             w.write_bytes(files.ext_id.data(),     hdr.file_count * sizeof(u16));
@@ -626,8 +683,8 @@ bool DbPersistence::save(FileDatabase& db, const std::wstring& path) {
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
-bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_migrated_v1) {
-    if (out_migrated_v1) *out_migrated_v1 = false;
+bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_migrated) {
+    if (out_migrated) *out_migrated = false;
     init_pinyin_table();
 
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -640,7 +697,7 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
         return false;
     }
 
-    // Peek header first to dispatch v2 (zero-decode direct ReadFile) vs v1 (auto-migration)
+    // Peek header first to dispatch v3 (zero-decode), v2 (instant CJK-only upgrade), or v1 (migration)
     DbHeader hdr{};
     DWORD got = 0;
     if (!ReadFile(h, &hdr, sizeof(hdr), &got, nullptr) || got != sizeof(hdr) || hdr.magic != kMagic) {
@@ -651,16 +708,17 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
     if (hdr.version == kVersionV1) {
         const bool ok = load_v1_migrated(h, static_cast<u64>(fsz.QuadPart), db);
         CloseHandle(h);
-        if (ok && out_migrated_v1) *out_migrated_v1 = true;
+        if (ok && out_migrated) *out_migrated = true;
         return ok;
     }
 
-    if (hdr.version != kVersion) {
+    const bool is_v2 = (hdr.version == kVersionV2);
+    if (hdr.version != kVersion && !is_v2) {
         CloseHandle(h);
         return false;
     }
 
-    // Fast v2 direct bulk load (ZERO front-coding decode, ZERO Bloom build, ZERO Pinyin scan!)
+    // Fast v3/v2 direct bulk load (ZERO front-coding decode, ZERO Bloom build!)
     FileSeqReader r(h, static_cast<u64>(fsz.QuadPart) - sizeof(hdr));
     bool ok = true;
 
@@ -688,7 +746,8 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
     DirTable dirs;
     if (ok) {
         ok = read_block_arena(r, hdr.dir_count, dirs.base_names) &&
-             read_pinyin_index(r, dirs.pinyin);
+             (is_v2 ? read_pinyin_index_v2_upgrade(r, dirs.base_names, dirs.pinyin)
+                    : read_pinyin_index_v3(r, dirs.pinyin));
         if (ok && hdr.dir_count > 0) {
             constexpr size_t kLivePad = 4096;
             dirs.parent_dir.reserve(hdr.dir_count + kLivePad);
@@ -719,7 +778,8 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
     FileTable files;
     if (ok) {
         ok = read_block_arena(r, hdr.file_count, files.base_names) &&
-             read_pinyin_index(r, files.pinyin);
+             (is_v2 ? read_pinyin_index_v2_upgrade(r, files.base_names, files.pinyin)
+                    : read_pinyin_index_v3(r, files.pinyin));
         if (ok && hdr.file_count > 0) {
             constexpr size_t kLivePad = 8192;
             files.parent_dir.reserve(hdr.file_count + kLivePad);
@@ -756,6 +816,7 @@ bool DbPersistence::load(FileDatabase& db, const std::wstring& path, bool* out_m
 
     CloseHandle(h);
     if (!ok) return false;
+    if (is_v2 && out_migrated) *out_migrated = true;
 
     // Count live entries & collect any dead base IDs (v2 compacted snapshots have 0 dead entries!)
     u32 live_d = 0, live_f = 0;
