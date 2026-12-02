@@ -74,9 +74,10 @@ bool decode_data_runs(const u8* runs, size_t max_bytes, std::vector<MftExtent>& 
 }
 
 bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
-                      u64 record_index, ParsedMftRecord& out) {
+                      u64 record_index, ParsedMftRecord& out, u64 bytes_per_cluster) {
     out = ParsedMftRecord{};
     out.record_num = record_index;
+    const u64 clus_sz = bytes_per_cluster ? bytes_per_cluster : 4096ULL;
 
     const auto* hdr = reinterpret_cast<const MftRecordHeader*>(record_buf);
     if (hdr->magic != kMftMagicFile) return false;
@@ -101,41 +102,83 @@ bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
         if (attr->length < 16 || offset + attr->length > record_size) break;
 
         if (attr->type == kAttrStandardInfo && attr->non_resident == 0) {
-            const u32 val_off = offset + attr->resident.value_offset;
-            if (attr->resident.value_length >= sizeof(MftStandardInfo) &&
-                val_off + sizeof(MftStandardInfo) <= record_size) {
-                const auto* si = reinterpret_cast<const MftStandardInfo*>(record_buf + val_off);
-                out.has_si = true;
-                out.date_created  = si->creation_time;
-                out.date_modified = si->modified_time;
-                out.attrs         = si->file_attributes;
-            }
-        } else if (attr->type == kAttrFileName && attr->non_resident == 0) {
-            const u32 val_off = offset + attr->resident.value_offset;
-            if (attr->resident.value_length >= offsetof(MftFileNameAttr, name) &&
-                val_off + attr->resident.value_length <= record_size) {
-                const auto* fn = reinterpret_cast<const MftFileNameAttr*>(record_buf + val_off);
-                const u32 name_bytes = static_cast<u32>(fn->name_length) * sizeof(wchar_t);
-                if (offsetof(MftFileNameAttr, name) + name_bytes <= attr->resident.value_length) {
-                    const size_t n8 = utf16_to_utf8_buf(fn->name, fn->name_length, utf8_tmp, sizeof(utf8_tmp));
-                    ParsedNameLink link{};
-                    link.parent_frn = fn->parent_dir_ref & kFrnMask;
-                    link.name_utf8.assign(utf8_tmp, n8);
-                    link.ns       = fn->name_namespace;
-                    link.fn_size  = fn->real_size;
-                    link.fn_mtime = fn->modified_time;
-                    link.fn_ctime = fn->creation_time;
-                    out.names.push_back(std::move(link));
+            if (attr->length >= 24 && offset + 24 <= record_size) {
+                const u32 val_off = offset + attr->resident.value_offset;
+                if (attr->resident.value_length >= sizeof(MftStandardInfo) &&
+                    val_off + sizeof(MftStandardInfo) <= record_size) {
+                    const auto* si = reinterpret_cast<const MftStandardInfo*>(record_buf + val_off);
+                    out.has_si = true;
+                    out.date_created  = si->creation_time;
+                    out.date_modified = si->modified_time;
+                    out.attrs         = si->file_attributes;
                 }
             }
-        } else if (attr->type == kAttrData && attr->name_length == 0) {
-            // Unnamed $DATA stream = primary file content size
+        } else if (attr->type == kAttrFileName && attr->non_resident == 0) {
+            if (attr->length >= 24 && offset + 24 <= record_size) {
+                const u32 val_off = offset + attr->resident.value_offset;
+                if (attr->resident.value_length >= offsetof(MftFileNameAttr, name) &&
+                    val_off + attr->resident.value_length <= record_size) {
+                    const auto* fn = reinterpret_cast<const MftFileNameAttr*>(record_buf + val_off);
+                    const u32 name_bytes = static_cast<u32>(fn->name_length) * sizeof(wchar_t);
+                    if (offsetof(MftFileNameAttr, name) + name_bytes <= attr->resident.value_length) {
+                        const size_t n8 = utf16_to_utf8_buf(fn->name, fn->name_length, utf8_tmp, sizeof(utf8_tmp));
+                        ParsedNameLink link{};
+                        link.parent_frn = fn->parent_dir_ref & kFrnMask;
+                        link.name_utf8.assign(utf8_tmp, n8);
+                        link.ns       = fn->name_namespace;
+                        link.fn_size  = fn->real_size;
+                        link.fn_mtime = fn->modified_time;
+                        link.fn_ctime = fn->creation_time;
+                        out.names.push_back(std::move(link));
+                    }
+                }
+            }
+        } else if (attr->type == kAttrData) {
             if (attr->non_resident == 0) {
-                out.data_size = attr->resident.value_length;
-                out.has_unnamed_data = true;
-            } else if (attr->non_res.lowest_vcn == 0) {
-                out.data_size = attr->non_res.data_size;
-                out.has_unnamed_data = true;
+                // Resident $DATA: external allocated size is 0 (lives inside 1KB MFT record)
+                if (attr->name_length == 0 && attr->length >= 24 && offset + 24 <= record_size) {
+                    out.data_size = attr->resident.value_length;
+                    out.has_unnamed_data = true;
+                }
+            } else if (attr->length >= 64 && offset + 64 <= record_size) {
+                // Non-resident $DATA (both unnamed primary stream and named ADS streams)
+                if (attr->name_length == 0 && attr->non_res.lowest_vcn == 0) {
+                    out.data_size = attr->non_res.data_size;
+                    out.has_unnamed_data = true;
+                }
+                const bool comp_or_sparse = (attr->flags & 0x8001u) != 0 ||
+                                            attr->non_res.compression_unit > 0;
+                if (comp_or_sparse) {
+                    out.is_compressed_or_sparse = true;
+                }
+                if (attr->non_res.lowest_vcn == 0) {
+                    const bool has_compressed_size_field =
+                        comp_or_sparse &&
+                        attr->non_res.data_runs_offset >= 72 &&
+                        attr->length >= 72 &&
+                        offset + 72 <= record_size &&
+                        (attr->name_length == 0 || attr->name_offset >= 72);
+                    if (has_compressed_size_field) {
+                        u64 comp_sz = 0;
+                        std::memcpy(&comp_sz, record_buf + offset + 64, sizeof(comp_sz));
+                        out.allocated_size += comp_sz;
+                    } else if (comp_or_sparse &&
+                               attr->non_res.data_runs_offset >= 64 &&
+                               attr->non_res.data_runs_offset < attr->length) {
+                        std::vector<MftExtent> extents;
+                        decode_data_runs(record_buf + offset + attr->non_res.data_runs_offset,
+                                         attr->length - attr->non_res.data_runs_offset,
+                                         extents);
+                        for (const auto& ex : extents) {
+                            if (!ex.sparse) {
+                                out.allocated_size += ex.cluster_count * clus_sz;
+                            }
+                        }
+                    } else {
+                        out.allocated_size += attr->non_res.allocated_size;
+                    }
+                    out.has_allocated = true;
+                }
             }
         }
 
@@ -273,12 +316,30 @@ void filter_dos_short_names(std::vector<ParsedNameLink>& links) {
     if (!kept.empty()) links.swap(kept);
 }
 
+std::string system_meta_name(u64 rec_idx) {
+    switch (rec_idx) {
+    case 0:  return "$MFT";
+    case 1:  return "$MFTMirr";
+    case 2:  return "$LogFile";
+    case 3:  return "$Volume";
+    case 4:  return "$AttrDef";
+    case 6:  return "$Bitmap";
+    case 7:  return "$Boot";
+    case 8:  return "$BadClus";
+    case 9:  return "$Secure";
+    case 10: return "$UpCase";
+    case 11: return "$Extend";
+    default: return "$Meta_" + std::to_string(rec_idx);
+    }
+}
+
 } // namespace
 
 RawScanResult MftRawReader::scan_volume(
     const VolumeInfo& vol,
     const ScanProgressCb& progress_cb,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag,
+    MftScanOptions opts) {
 
     RawScanResult result;
     result.volume = vol;
@@ -342,10 +403,13 @@ RawScanResult MftRawReader::scan_volume(
     struct ExtPatch {
         bool has_si = false;
         bool has_data = false;
+        bool has_allocated = false;
+        bool is_compressed = false;
         u32  attrs = 0;
         u64  ctime = 0;
         u64  mtime = 0;
         u64  size = 0;
+        u64  allocated_size = 0;
         std::vector<ParsedNameLink> extra_names;
     };
     std::unordered_map<u64, ExtPatch> ext_patches;
@@ -387,11 +451,11 @@ RawScanResult MftRawReader::scan_volume(
             const u64 recs_in_chunk = to_read / rec_sz;
             for (u64 r = 0; r < recs_in_chunk; ++r) {
                 const u64 rec_idx = global_rec_index + r;
-                // Skip NTFS internal metadata records 0..15 except root dir 5
-                if (rec_idx < 16 && rec_idx != 5) continue;
+                // Skip NTFS internal metadata records 0..15 except root dir 5 unless requested
+                if (!opts.include_system_meta && rec_idx < 16 && rec_idx != 5) continue;
 
                 u8* rec_ptr = io_buf.data() + r * rec_sz;
-                if (!parse_mft_record(rec_ptr, rec_sz, sec_sz, rec_idx, parsed)) {
+                if (!parse_mft_record(rec_ptr, rec_sz, sec_sz, rec_idx, parsed, clus_sz)) {
                     continue;
                 }
 
@@ -407,6 +471,13 @@ RawScanResult MftRawReader::scan_volume(
                     if (parsed.has_unnamed_data) {
                         patch.has_data = true;
                         patch.size = parsed.data_size;
+                    }
+                    if (parsed.has_allocated) {
+                        patch.has_allocated = true;
+                        patch.allocated_size += parsed.allocated_size;
+                    }
+                    if (parsed.is_compressed_or_sparse) {
+                        patch.is_compressed = true;
                     }
                     for (auto& nl : parsed.names) {
                         patch.extra_names.push_back(std::move(nl));
@@ -430,14 +501,28 @@ RawScanResult MftRawReader::scan_volume(
                     continue;
                 }
 
+                if (opts.include_system_meta && rec_idx < 16 && rec_idx != 5 &&
+                    parsed.names.empty() && parsed.allocated_size > 0) {
+                    ParsedNameLink syn{};
+                    syn.parent_frn = 5;
+                    syn.name_utf8  = system_meta_name(rec_idx);
+                    syn.ns         = 1;
+                    syn.fn_size    = parsed.data_size;
+                    syn.fn_mtime   = parsed.date_modified;
+                    syn.fn_ctime   = parsed.date_created;
+                    parsed.names.push_back(std::move(syn));
+                }
+
                 filter_dos_short_names(parsed.names);
                 if (parsed.names.empty()) continue;
 
+                bool emitted_first = false;
                 for (size_t li = 0; li < parsed.names.size(); ++li) {
                     const auto& nl = parsed.names[li];
                     if (nl.name_utf8.empty()) continue;
-                    // Skip NTFS system dotfiles directly under root ($MFT, $Extend, etc.)
-                    if (nl.parent_frn == 5 && nl.name_utf8[0] == '$') continue;
+                    const bool is_root_meta = (nl.parent_frn == 5 && nl.name_utf8[0] == '$');
+                    // Skip NTFS system dotfiles directly under root ($MFT, $Extend, etc.) unless requested
+                    if (!opts.include_system_meta && is_root_meta) continue;
 
                     RawRecord rr{};
                     rr.frn           = rec_idx;
@@ -447,11 +532,22 @@ RawScanResult MftRawReader::scan_volume(
                     rr.date_created  = parsed.has_si ? parsed.date_created  : nl.fn_ctime;
                     rr.attrs         = parsed.attrs | (parsed.is_dir ? FILE_ATTRIBUTE_DIRECTORY : 0u);
                     rr.is_dir        = parsed.is_dir ? 1 : 0;
+                    if (!emitted_first) {
+                        emitted_first = true;
+                        rr.allocated_size = (opts.track_allocated && !parsed.is_dir) ? parsed.allocated_size : 0;
+                        frn_to_first_idx.insert_or_assign(rec_idx, static_cast<u32>(result.records.size()));
+                    } else {
+                        rr.allocated_size = 0;
+                        rr.flags |= kRawFlagHardlinkDup;
+                    }
+                    if (opts.track_allocated && parsed.is_compressed_or_sparse) {
+                        rr.flags |= kRawFlagCompressed;
+                    }
+                    if (opts.include_system_meta && ((rec_idx < 16 && rec_idx != 5) || is_root_meta)) {
+                        rr.flags |= kRawFlagSystemMeta;
+                    }
                     rr.name_off      = result.names.append(nl.name_utf8);
                     rr.name_len      = static_cast<u16>(nl.name_utf8.size());
-                    if (li == 0) {
-                        frn_to_first_idx.insert_or_assign(rec_idx, static_cast<u32>(result.records.size()));
-                    }
                     result.records.push_back(rr);
                 }
             }
@@ -478,18 +574,42 @@ RawScanResult MftRawReader::scan_volume(
                 rr.date_created  = patch.ctime;
                 rr.attrs         = patch.attrs;
             }
+            if (opts.track_allocated && !rr.is_dir) {
+                if (patch.has_allocated) {
+                    rr.allocated_size += patch.allocated_size;
+                }
+                if (patch.is_compressed) {
+                    rr.flags |= kRawFlagCompressed;
+                }
+            }
         } else if (!patch.extra_names.empty()) {
             filter_dos_short_names(patch.extra_names);
+            bool emitted_first = false;
             for (const auto& nl : patch.extra_names) {
                 if (nl.name_utf8.empty()) continue;
+                const bool is_root_meta = (nl.parent_frn == 5 && nl.name_utf8[0] == '$');
+                if (!opts.include_system_meta && is_root_meta) continue;
                 RawRecord rr{};
                 rr.frn           = base_frn;
                 rr.parent_frn    = nl.parent_frn;
-                rr.file_size     = patch.has_data ? patch.size : nl.fn_size;
+                rr.is_dir        = (patch.attrs & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+                rr.file_size     = rr.is_dir ? 0 : (patch.has_data ? patch.size : nl.fn_size);
                 rr.date_modified = patch.has_si ? patch.mtime : nl.fn_mtime;
                 rr.date_created  = patch.has_si ? patch.ctime : nl.fn_ctime;
                 rr.attrs         = patch.attrs;
-                rr.is_dir        = (patch.attrs & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+                if (!emitted_first) {
+                    emitted_first = true;
+                    rr.allocated_size = (opts.track_allocated && !rr.is_dir) ? patch.allocated_size : 0;
+                } else {
+                    rr.allocated_size = 0;
+                    rr.flags |= kRawFlagHardlinkDup;
+                }
+                if (opts.track_allocated && patch.is_compressed) {
+                    rr.flags |= kRawFlagCompressed;
+                }
+                if (opts.include_system_meta && ((base_frn < 16 && base_frn != 5) || is_root_meta)) {
+                    rr.flags |= kRawFlagSystemMeta;
+                }
                 rr.name_off      = result.names.append(nl.name_utf8);
                 rr.name_len      = static_cast<u16>(nl.name_utf8.size());
                 result.records.push_back(rr);

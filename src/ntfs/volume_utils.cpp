@@ -2,8 +2,80 @@
 #include "core/utf8.h"
 #include <windows.h>
 #include <psapi.h>
+#include <iterator>
 
 namespace hs {
+
+VolumeSpaceInfo query_volume_space(std::string_view root_path, bool is_whole_volume) {
+    VolumeSpaceInfo info{};
+    info.is_whole_volume = is_whole_volume;
+    if (root_path.empty()) return info;
+
+    std::wstring wpath = utf8_to_utf16(root_path);
+    for (wchar_t& ch : wpath) {
+        if (ch == L'/') ch = L'\\';
+    }
+    if (wpath.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        wpath = L"\\\\" + wpath.substr(8);
+    } else if (wpath.rfind(L"\\\\?\\", 0) == 0) {
+        wpath = wpath.substr(4);
+    }
+    if (wpath.size() == 2 && wpath[1] == L':') {
+        wpath.push_back(L'\\');
+    }
+
+    std::wstring vol_root;
+    wchar_t root_buf[1024] = {};
+    if (GetVolumePathNameW(wpath.c_str(), root_buf, static_cast<DWORD>(std::size(root_buf)))) {
+        vol_root = root_buf;
+    } else if (wpath.size() >= 2 &&
+               ((wpath[0] >= L'A' && wpath[0] <= L'Z') || (wpath[0] >= L'a' && wpath[0] <= L'z')) &&
+               wpath[1] == L':') {
+        vol_root = { wpath[0], L':', L'\\' };
+    } else if (wpath.rfind(L"\\\\", 0) == 0) {
+        const size_t srv_end = wpath.find(L'\\', 2);
+        if (srv_end != std::wstring::npos && srv_end + 1 < wpath.size()) {
+            const size_t share_end = wpath.find(L'\\', srv_end + 1);
+            vol_root = (share_end == std::wstring::npos)
+                ? (wpath + L'\\')
+                : wpath.substr(0, share_end + 1);
+        }
+    }
+
+    if (vol_root.empty()) return info;
+    if (vol_root.back() != L'\\') vol_root.push_back(L'\\');
+
+    ULARGE_INTEGER avail_bytes{};
+    ULARGE_INTEGER total_bytes{};
+    ULARGE_INTEGER free_bytes{};
+    if (GetDiskFreeSpaceExW(vol_root.c_str(), &avail_bytes, &total_bytes, &free_bytes)) {
+        info.total_bytes = static_cast<u64>(total_bytes.QuadPart);
+        info.free_bytes  = static_cast<u64>(free_bytes.QuadPart);
+        info.used_bytes  = (info.total_bytes > info.free_bytes)
+                         ? (info.total_bytes - info.free_bytes)
+                         : 0ULL;
+    }
+
+    DWORD sectors_per_cluster = 0;
+    DWORD bytes_per_sector = 0;
+    DWORD free_clusters = 0;
+    DWORD total_clusters = 0;
+    if (GetDiskFreeSpaceW(vol_root.c_str(), &sectors_per_cluster, &bytes_per_sector,
+                          &free_clusters, &total_clusters)) {
+        const u64 clus = static_cast<u64>(sectors_per_cluster) * static_cast<u64>(bytes_per_sector);
+        if (clus > 0) {
+            info.cluster_size = clus;
+        }
+    }
+
+    wchar_t label_buf[MAX_PATH + 1] = {};
+    if (GetVolumeInformationW(vol_root.c_str(), label_buf, static_cast<DWORD>(std::size(label_buf)),
+                              nullptr, nullptr, nullptr, nullptr, 0)) {
+        info.volume_label = utf16_to_utf8(label_buf, wcslen(label_buf));
+    }
+
+    return info;
+}
 
 std::vector<VolumeInfo> enumerate_local_volumes(bool include_removable) {
     std::vector<VolumeInfo> vols;

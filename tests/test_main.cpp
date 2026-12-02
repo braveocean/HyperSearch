@@ -5,7 +5,10 @@
 #include "core/utf8.h"
 #include "index/db_persistence.h"
 #include "index/file_database.h"
+#include "ntfs/dir_scanner.h"
+#include "ntfs/mft_raw_reader.h"
 #include "ntfs/mft_structures.h"
+#include "ntfs/volume_utils.h"
 #include "query/query_engine.h"
 #include "query/regex_engine.h"
 #include "updater/updater.h"
@@ -301,6 +304,297 @@ void test_ntfs_mft_parser() {
     HS_EXPECT(parsed.names.size() == 1 && parsed.names[0].name_utf8 == "vulkan_core.cpp", "parsed $FN name");
     HS_EXPECT(*reinterpret_cast<hs::u16*>(rec.data() + 510) == 0xAAAA, "USA sector 0 fixup restored");
     HS_EXPECT(*reinterpret_cast<hs::u16*>(rec.data() + 1022) == 0xBBBB, "USA sector 1 fixup restored");
+}
+
+void test_mft_allocated_and_hardlinks() {
+    std::printf("Running test_mft_allocated_and_hardlinks...\n");
+
+    auto init_mft_rec = [](hs::u32 rec_num) {
+        std::vector<hs::u8> rec(1024, 0);
+        auto* hdr = reinterpret_cast<hs::MftRecordHeader*>(rec.data());
+        hdr->magic = hs::kMftMagicFile;
+        hdr->usa_offset = 48;
+        hdr->usa_count = 3;
+        hdr->attrs_offset = 56;
+        hdr->flags = hs::kMftFlagInUse;
+        hdr->bytes_used = 1024;
+        hdr->bytes_allocated = 1024;
+        hdr->record_number = rec_num;
+
+        auto* usa = reinterpret_cast<hs::u16*>(rec.data() + 48);
+        usa[0] = 0x2468;
+        usa[1] = 0x1111;
+        usa[2] = 0x2222;
+        *reinterpret_cast<hs::u16*>(rec.data() + 510) = 0x2468;
+        *reinterpret_cast<hs::u16*>(rec.data() + 1022) = 0x2468;
+        return rec;
+    };
+
+    auto append_si = [](std::vector<hs::u8>& rec, hs::u32& off) {
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrStandardInfo;
+        a->length = 72;
+        a->non_resident = 0;
+        a->resident.value_offset = 24;
+        a->resident.value_length = sizeof(hs::MftStandardInfo);
+        auto* si = reinterpret_cast<hs::MftStandardInfo*>(rec.data() + off + 24);
+        si->creation_time = 134000000000000000ULL;
+        si->modified_time = 134100000000000000ULL;
+        si->file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+        off += a->length;
+    };
+
+    auto append_fn = [](std::vector<hs::u8>& rec, hs::u32& off, hs::u64 parent_frn, hs::u8 ns, const wchar_t* wname) {
+        const hs::u8 nchars = static_cast<hs::u8>(std::wcslen(wname));
+        const hs::u32 val_len = static_cast<hs::u32>(offsetof(hs::MftFileNameAttr, name) + nchars * sizeof(wchar_t));
+        const hs::u32 attr_len = ((24u + val_len + 7u) / 8u) * 8u;
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrFileName;
+        a->length = attr_len;
+        a->non_resident = 0;
+        a->resident.value_offset = 24;
+        a->resident.value_length = val_len;
+        auto* fn = reinterpret_cast<hs::MftFileNameAttr*>(rec.data() + off + 24);
+        fn->parent_dir_ref = parent_frn;
+        fn->name_length = nchars;
+        fn->name_namespace = ns;
+        std::memcpy(fn->name, wname, nchars * sizeof(wchar_t));
+        off += a->length;
+    };
+
+    // 1. Resident small file: data_size == 128, allocated_size == 0
+    {
+        auto rec = init_mft_rec(101);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 1, L"small.txt");
+
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrData;
+        a->length = 24 + 128;
+        a->non_resident = 0;
+        a->name_length = 0;
+        a->resident.value_offset = 24;
+        a->resident.value_length = 128;
+        off += a->length;
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 101, parsed, 4096), "Resident record parses");
+        HS_EXPECT(parsed.has_unnamed_data && parsed.data_size == 128, "Resident file data_size == 128");
+        HS_EXPECT(parsed.allocated_size == 0, "Resident file allocated_size == 0");
+        HS_EXPECT(!parsed.is_compressed_or_sparse, "Resident file not compressed/sparse");
+    }
+
+    // 2. Non-resident regular file (13000 / 16384) + named ADS (4096) => data_size == 13000, allocated_size == 20480
+    {
+        auto rec = init_mft_rec(102);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 1, L"regular.bin");
+
+        {
+            auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+            a->type = hs::kAttrData;
+            a->length = 72;
+            a->non_resident = 1;
+            a->name_length = 0;
+            a->non_res.lowest_vcn = 0;
+            a->non_res.highest_vcn = 3;
+            a->non_res.data_runs_offset = 64;
+            a->non_res.allocated_size = 16384;
+            a->non_res.data_size = 13000;
+            a->non_res.initialized_size = 13000;
+            off += a->length;
+        }
+        {
+            const wchar_t ads_name[] = L"ads";
+            auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+            a->type = hs::kAttrData;
+            a->length = 80;
+            a->non_resident = 1;
+            a->name_length = 3;
+            a->name_offset = 64;
+            a->non_res.lowest_vcn = 0;
+            a->non_res.highest_vcn = 0;
+            a->non_res.data_runs_offset = 72;
+            a->non_res.allocated_size = 4096;
+            a->non_res.data_size = 512;
+            a->non_res.initialized_size = 512;
+            std::memcpy(rec.data() + off + 64, ads_name, 6);
+            off += a->length;
+        }
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 102, parsed, 4096), "Non-resident + ADS parses");
+        HS_EXPECT(parsed.has_unnamed_data && parsed.data_size == 13000, "Regular file data_size == 13000");
+        HS_EXPECT(parsed.has_allocated && parsed.allocated_size == 20480, "Regular + ADS allocated_size == 20480");
+        HS_EXPECT(!parsed.is_compressed_or_sparse, "Regular + ADS not compressed/sparse");
+    }
+
+    // 3. Sparse/compressed non-resident file with compressed_size = 8192 at offset 64
+    {
+        auto rec = init_mft_rec(103);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 1, L"compressed.dat");
+
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrData;
+        a->length = 80;
+        a->non_resident = 1;
+        a->name_length = 0;
+        a->flags = 0x8000u;
+        a->non_res.lowest_vcn = 0;
+        a->non_res.highest_vcn = 255;
+        a->non_res.data_runs_offset = 72;
+        a->non_res.compression_unit = 4;
+        a->non_res.allocated_size = 1048576ULL;
+        a->non_res.data_size = 1000000ULL;
+        a->non_res.initialized_size = 1000000ULL;
+        const hs::u64 comp_sz = 8192ULL;
+        std::memcpy(rec.data() + off + 64, &comp_sz, sizeof(comp_sz));
+        off += a->length;
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 103, parsed, 4096), "Compressed/sparse record parses");
+        HS_EXPECT(parsed.is_compressed_or_sparse, "is_compressed_or_sparse == true");
+        HS_EXPECT(parsed.data_size == 1000000ULL, "Compressed/sparse data_size == 1000000");
+        HS_EXPECT(parsed.has_allocated && parsed.allocated_size == 8192ULL, "Compressed/sparse allocated_size == 8192");
+    }
+
+    // 4. Sparse non-resident file WITHOUT compressed_size (data_runs_offset = 64):
+    //    2 non-sparse clusters + 10 sparse clusters + 1 non-sparse cluster => 3 * 4096 = 12288
+    {
+        auto rec = init_mft_rec(104);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 1, L"sparse_runs.bin");
+
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrData;
+        a->length = 80;
+        a->non_resident = 1;
+        a->name_length = 0;
+        a->flags = 0x8000u;
+        a->non_res.lowest_vcn = 0;
+        a->non_res.highest_vcn = 12;
+        a->non_res.data_runs_offset = 64;
+        a->non_res.compression_unit = 0;
+        a->non_res.allocated_size = 13ULL * 4096ULL;
+        a->non_res.data_size = 50000ULL;
+        a->non_res.initialized_size = 50000ULL;
+
+        const hs::u8 sparse_runs[] = {
+            0x11, 0x02, 0x10, // 2 clusters @ LCN 0x10
+            0x01, 0x0A,       // 10 sparse clusters
+            0x11, 0x01, 0x10, // 1 cluster @ LCN 0x20
+            0x00
+        };
+        std::memcpy(rec.data() + off + 64, sparse_runs, sizeof(sparse_runs));
+        off += a->length;
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 104, parsed, 4096), "Sparse runs record parses");
+        HS_EXPECT(parsed.is_compressed_or_sparse, "Sparse runs is_compressed_or_sparse == true");
+        HS_EXPECT(parsed.has_allocated && parsed.allocated_size == 12288ULL,
+                  "Sparse runs allocated_size == 3 * 4096 (12288)");
+    }
+
+    // 5. Multi-link hardlink record (2 Win32 $FILE_NAME links under different parents + 1 DOS 8.3 link)
+    {
+        auto rec = init_mft_rec(105);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 10, 1, L"hardlink_one.txt");
+        append_fn(rec, off, 20, 1, L"hardlink_two.txt");
+        append_fn(rec, off, 10, 2, L"HARDLI~1.TXT");
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 105, parsed, 4096), "Multi-link hardlink record parses");
+        HS_EXPECT(parsed.names.size() == 3, "All 3 $FILE_NAME links extracted");
+        if (parsed.names.size() == 3) {
+            HS_EXPECT(parsed.names[0].parent_frn == 10 && parsed.names[0].ns == 1 &&
+                      parsed.names[0].name_utf8 == "hardlink_one.txt", "Link 0 parent/ns/name accurate");
+            HS_EXPECT(parsed.names[1].parent_frn == 20 && parsed.names[1].ns == 1 &&
+                      parsed.names[1].name_utf8 == "hardlink_two.txt", "Link 1 parent/ns/name accurate");
+            HS_EXPECT(parsed.names[2].parent_frn == 10 && parsed.names[2].ns == 2 &&
+                      parsed.names[2].name_utf8 == "HARDLI~1.TXT", "Link 2 DOS 8.3 parent/ns/name accurate");
+        }
+    }
+
+    // 6. query_volume_space("C:", true) & folder normalization + DirScanner allocated tracking
+    {
+        const auto vs = hs::query_volume_space("C:", true);
+        HS_EXPECT(vs.is_whole_volume == true, "query_volume_space preserves is_whole_volume");
+        HS_EXPECT(vs.total_bytes > 0, "query_volume_space(C:) total_bytes > 0");
+        HS_EXPECT(vs.cluster_size >= 512, "query_volume_space(C:) cluster_size >= 512");
+        HS_EXPECT(vs.used_bytes <= vs.total_bytes, "query_volume_space(C:) used_bytes <= total_bytes");
+
+        const auto vs_sub = hs::query_volume_space("C:\\Windows", false);
+        HS_EXPECT(!vs_sub.is_whole_volume && vs_sub.total_bytes == vs.total_bytes &&
+                  vs_sub.cluster_size == vs.cluster_size,
+                  "query_volume_space normalizes subfolder to same volume geometry");
+
+        hs::MftScanOptions mopts{};
+        hs::DirScanOptions dopts{};
+        HS_EXPECT(!mopts.include_system_meta && !mopts.track_allocated, "MftScanOptions defaults preserve search behavior");
+        HS_EXPECT(!dopts.track_allocated && dopts.cluster_size == 4096, "DirScanOptions defaults preserve search behavior");
+        HS_EXPECT(sizeof(hs::RawRecord) == 64 &&
+                  hs::kRawFlagHardlinkDup == 0x01u &&
+                  hs::kRawFlagSystemMeta == 0x02u &&
+                  hs::kRawFlagCompressed == 0x04u,
+                  "RawRecord layout and flags match spec");
+
+        wchar_t tmp_base[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp_base);
+        const std::wstring tmp_dir = std::wstring(tmp_base) + L"hs_dir_alloc_test";
+        CreateDirectoryW(tmp_dir.c_str(), nullptr);
+        const std::wstring f1 = tmp_dir + L"\\one_byte.bin";
+        const std::wstring f0 = tmp_dir + L"\\zero_byte.bin";
+        {
+            HANDLE hf1 = CreateFileW(f1.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf1 != INVALID_HANDLE_VALUE) {
+                const char b = 'x';
+                DWORD wr = 0;
+                WriteFile(hf1, &b, 1, &wr, nullptr);
+                CloseHandle(hf1);
+            }
+            HANDLE hf0 = CreateFileW(f0.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf0 != INVALID_HANDLE_VALUE) {
+                CloseHandle(hf0);
+            }
+        }
+
+        hs::VolumeInfo vi{};
+        vi.drive_letter = 0;
+        vi.root_path = hs::utf16_to_utf8(tmp_dir);
+        vi.fs_name = "FOLDER";
+
+        const auto sc_default = hs::DirScanner::scan_root(vi, 2);
+        const auto sc_alloc   = hs::DirScanner::scan_root(vi, 2, nullptr, nullptr, hs::DirScanOptions{ true, 4096 });
+        DeleteFileW(f1.c_str());
+        DeleteFileW(f0.c_str());
+        RemoveDirectoryW(tmp_dir.c_str());
+
+        HS_EXPECT(sc_default.success && sc_alloc.success && sc_alloc.access_denied_dirs == 0,
+                  "DirScanner temp folder scan succeeds");
+        hs::u64 def_alloc_sum = 0;
+        hs::u64 one_alloc = 0;
+        hs::u64 zero_alloc = 999;
+        for (const auto& r : sc_default.records) def_alloc_sum += r.allocated_size;
+        for (const auto& r : sc_alloc.records) {
+            const auto nm = sc_alloc.names.get(r.name_off, r.name_len);
+            if (nm == "one_byte.bin") one_alloc = r.allocated_size;
+            else if (nm == "zero_byte.bin") zero_alloc = r.allocated_size;
+        }
+        HS_EXPECT(def_alloc_sum == 0, "DirScanner default options keep allocated_size == 0");
+        HS_EXPECT(one_alloc == 4096 && zero_alloc == 0, "DirScanner track_allocated rounds 1B->4096 and 0B->0");
+    }
 }
 
 void test_regex_engine() {
@@ -742,6 +1036,7 @@ int main() {
     test_block_arena_and_bloom_simd();
     test_pinyin();
     test_ntfs_mft_parser();
+    test_mft_allocated_and_hardlinks();
     test_regex_engine();
     test_database_query_and_persistence();
     test_updater_json_and_semver();

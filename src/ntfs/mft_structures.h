@@ -122,10 +122,13 @@ struct ParsedMftRecord {
     bool is_dir = false;
     bool has_si = false;
     bool has_unnamed_data = false;
+    bool has_allocated = false;
+    bool is_compressed_or_sparse = false;
     u32  attrs = 0;
     u64  date_created = 0;
     u64  date_modified = 0;
     u64  data_size = 0;
+    u64  allocated_size = 0;
     std::vector<ParsedNameLink> names; // Usually 1 (or >1 for hard links)
 };
 
@@ -133,6 +136,6 @@ struct ParsedMftRecord {
 bool apply_usa_fixup(u8* record_buf, u32 record_size, u32 bytes_per_sector) noexcept;
 bool decode_data_runs(const u8* runs, size_t max_bytes, std::vector<MftExtent>& out_extents);
 bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
-                      u64 record_index, ParsedMftRecord& out);
+                      u64 record_index, ParsedMftRecord& out, u64 bytes_per_cluster = 4096);
 
 } // namespace hs

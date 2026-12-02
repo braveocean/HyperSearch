@@ -16,12 +16,19 @@ RawScanResult DirScanner::scan_root(
     const VolumeInfo& vol,
     u32 max_threads,
     const ScanProgressCb& progress_cb,
-    const std::atomic<bool>* cancel_flag) {
+    const std::atomic<bool>* cancel_flag,
+    DirScanOptions opts) {
 
     RawScanResult result;
     result.volume = vol;
     result.root_frn = 1;
     const auto t0 = std::chrono::steady_clock::now();
+    const u64 clus = opts.cluster_size ? opts.cluster_size : 4096ULL;
+    constexpr DWORD kSpecialAllocMask =
+        FILE_ATTRIBUTE_COMPRESSED |
+        FILE_ATTRIBUTE_SPARSE_FILE |
+        FILE_ATTRIBUTE_OFFLINE |
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
     if (max_threads == 0) {
         const u32 hw = std::thread::hardware_concurrency();
@@ -60,6 +67,7 @@ RawScanResult DirScanner::scan_root(
 
     std::atomic<u64> next_frn{ 2 };
     std::atomic<u64> scanned_count{ 1 };
+    std::atomic<u32> denied_dirs{ 0 };
 
     struct ThreadChunk {
         StringArena            names;
@@ -133,6 +141,30 @@ RawScanResult DirScanner::scan_root(
                     rr.is_dir = is_dir ? 1 : 0;
                     rr.file_size = is_dir ? 0 :
                         ((static_cast<u64>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+                    if (opts.track_allocated && !is_dir) {
+                        rr.allocated_size = (rr.file_size == 0)
+                            ? 0ULL
+                            : (((rr.file_size - 1ULL) / clus) + 1ULL) * clus;
+                        if ((fd.dwFileAttributes & kSpecialAllocMask) != 0) {
+                            std::wstring fpath = wd.path_w;
+                            if (!fpath.empty() && fpath.back() != L'\\') fpath.push_back(L'\\');
+                            fpath.append(fn, wlen);
+                            if (fpath.size() > 240 && fpath.rfind(L"\\\\?\\", 0) != 0) {
+                                if (fpath.rfind(L"\\\\", 0) == 0) {
+                                    fpath = L"\\\\?\\UNC\\" + fpath.substr(2);
+                                } else {
+                                    fpath = L"\\\\?\\" + fpath;
+                                }
+                            }
+                            DWORD hi = 0;
+                            SetLastError(NO_ERROR);
+                            const DWORD lo = GetCompressedFileSizeW(fpath.c_str(), &hi);
+                            if (!(lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR)) {
+                                rr.allocated_size = (static_cast<u64>(hi) << 32) | lo;
+                                rr.flags |= kRawFlagCompressed;
+                            }
+                        }
+                    }
                     rr.date_modified = (static_cast<u64>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
                                        fd.ftLastWriteTime.dwLowDateTime;
                     rr.date_created  = (static_cast<u64>(fd.ftCreationTime.dwHighDateTime) << 32) |
@@ -155,6 +187,8 @@ RawScanResult DirScanner::scan_root(
                     }
                 } while (FindNextFileW(hfind, &fd));
                 FindClose(hfind);
+            } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+                denied_dirs.fetch_add(1, std::memory_order_relaxed);
             }
 
             {
@@ -177,6 +211,7 @@ RawScanResult DirScanner::scan_root(
         threads.emplace_back(worker_fn, i);
     }
     for (auto& t : threads) t.join();
+    result.access_denied_dirs = denied_dirs.load(std::memory_order_relaxed);
 
     // Merge thread-local chunks into single RawScanResult
     size_t total_recs = result.records.size();
