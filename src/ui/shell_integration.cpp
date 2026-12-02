@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <ole2.h>
 #include <wincodec.h>
 #include <cstring>
@@ -190,6 +191,25 @@ private:
     ULONG ref_ = 1;
 };
 
+bool run_sh_delete(HWND hwnd, const std::vector<std::wstring>& paths, FILEOP_FLAGS flags) {
+    if (paths.empty()) return false;
+    std::wstring multi;
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        multi.append(p);
+        multi.push_back(L'\0');
+    }
+    if (multi.empty()) return false;
+    multi.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = hwnd;
+    op.wFunc = FO_DELETE;
+    op.pFrom = multi.c_str();
+    op.fFlags = flags;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
 } // namespace
 
 void open_item(HWND hwnd, const std::wstring& full_path) {
@@ -337,20 +357,74 @@ void copy_files_to_clipboard(HWND hwnd, const std::vector<std::wstring>& paths, 
 }
 
 bool recycle_files(HWND hwnd, const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return false;
-    std::wstring multi;
-    for (const auto& p : paths) {
-        multi.append(p);
-        multi.push_back(L'\0');
-    }
-    multi.push_back(L'\0');
+    return run_sh_delete(hwnd, paths, FOF_ALLOWUNDO);
+}
 
-    SHFILEOPSTRUCTW op{};
-    op.hwnd = hwnd;
-    op.wFunc = FO_DELETE;
-    op.pFrom = multi.c_str();
-    op.fFlags = FOF_ALLOWUNDO;
-    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+bool permanent_delete_files(HWND hwnd, const std::vector<std::wstring>& paths) {
+    return run_sh_delete(hwnd, paths, FOF_NOCONFIRMATION);
+}
+
+bool path_exists_on_disk(const std::wstring& full_path) noexcept {
+    if (full_path.empty()) return false;
+
+    const wchar_t* query = full_path.c_str();
+    std::wstring extended;
+    const bool already_prefixed =
+        (full_path.rfind(L"\\\\?\\", 0) == 0) || (full_path.rfind(L"\\\\.\\", 0) == 0);
+    if (!already_prefixed && full_path.size() > 240) {
+        extended = full_path;
+        for (wchar_t& ch : extended) {
+            if (ch == L'/') ch = L'\\';
+        }
+        if (extended.rfind(L"\\\\", 0) == 0) {
+            extended = L"\\\\?\\UNC\\" + extended.substr(2);
+        } else {
+            extended = L"\\\\?\\" + extended;
+        }
+        query = extended.c_str();
+    }
+
+    const DWORD attrs = GetFileAttributesW(query);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    const DWORD err = GetLastError();
+    return err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED || err == ERROR_LOCK_VIOLATION;
+}
+
+bool pick_folder_dialog(HWND owner, std::wstring& out_folder) {
+    out_folder.clear();
+    const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool need_uninit = (hr_com == S_OK || hr_com == S_FALSE);
+
+    bool picked = false;
+    IFileOpenDialog* pfd = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&pfd))) && pfd) {
+        DWORD opts = 0;
+        if (SUCCEEDED(pfd->GetOptions(&opts))) {
+            pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        pfd->SetTitle(L"选择要分析磁盘占用的文件夹");
+        if (SUCCEEDED(pfd->Show(owner))) {
+            IShellItem* psi = nullptr;
+            if (SUCCEEDED(pfd->GetResult(&psi)) && psi) {
+                PWSTR psz = nullptr;
+                if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                    out_folder.assign(psz);
+                    CoTaskMemFree(psz);
+                    picked = !out_folder.empty();
+                }
+                psi->Release();
+            }
+        }
+        pfd->Release();
+    }
+
+    if (need_uninit) {
+        CoUninitialize();
+    }
+    return picked;
 }
 
 void show_context_menu(HWND hwnd, POINT screen_pt, const std::vector<std::wstring>& full_paths) {
