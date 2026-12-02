@@ -61,6 +61,7 @@ add_library(hs_engine STATIC
     src/query/regex_engine.cpp
     src/query/query_parser.cpp
     src/query/query_engine.cpp
+    src/analyzer/disk_tree.cpp
     src/updater/updater.cpp
 )
 

@@ -1,3 +1,4 @@
+#include "analyzer/disk_tree.h"
 #include "core/block_arena.h"
 #include "core/compact_columns.h"
 #include "core/pinyin.h"
@@ -1028,6 +1029,280 @@ void test_updater_json_and_semver() {
               "SHA256SUMS extraction");
 }
 
+void test_disk_tree_aggregation_and_deduction() {
+    std::printf("Running test_disk_tree_aggregation_and_deduction...\n");
+
+    auto make_scan = [](bool include_dlc) {
+        hs::RawScanResult scan;
+        scan.volume.volume_id = 0;
+        scan.volume.drive_letter = L'D';
+        scan.volume.root_path = "D:";
+        scan.volume.fs_name = "NTFS";
+        scan.volume.is_ntfs = true;
+        scan.volume.used_raw_mft = true;
+        scan.root_frn = 5;
+        scan.elapsed_ms = 12.5;
+        scan.access_denied_dirs = 1;
+        scan.success = true;
+
+        auto push_rec = [&](hs::u64 frn, hs::u64 parent_frn, std::string_view nm,
+                            bool is_dir, hs::u64 logical, hs::u64 alloc, hs::u8 flags,
+                            hs::u64 mtime) {
+            hs::RawRecord r{};
+            r.frn = frn;
+            r.parent_frn = parent_frn;
+            r.file_size = logical;
+            r.allocated_size = alloc;
+            r.date_modified = mtime;
+            r.name_off = scan.names.append(nm);
+            r.name_len = static_cast<hs::u16>(nm.size());
+            r.is_dir = is_dir ? 1 : 0;
+            r.flags = flags;
+            r.attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+            scan.records.push_back(r);
+        };
+
+        // Intentionally push Docs before Games to verify child sorting puts Games first
+        push_rec(5, 5, "D:", true, 0, 0, 0, 100);
+        push_rec(10, 5, "Docs", true, 0, 0, 0, 200);
+        push_rec(11, 5, "Games", true, 0, 0, 0, 300);
+        push_rec(20, 11, "big.pak", false, 500000ULL, 524288ULL, 0, 400);
+        push_rec(20, 11, "big_link.pak", false, 500000ULL, 0ULL, hs::kRawFlagHardlinkDup, 400);
+        push_rec(21, 10, "notes.txt", false, 1000ULL, 4096ULL, 0, 250);
+        if (include_dlc) {
+            push_rec(12, 11, "DLC", true, 0, 0, 0, 500);
+            push_rec(22, 12, "patch.pak", false, 200000ULL, 204800ULL, 0, 510);
+            push_rec(23, 12, "movie.mp4", false, 300000ULL, 307200ULL, 0, 520);
+        }
+        return scan;
+    };
+
+    hs::VolumeSpaceInfo space;
+    space.total_bytes = 10000000ULL;
+    space.free_bytes = 8000000ULL;
+    space.used_bytes = 2000000ULL;
+    space.cluster_size = 4096ULL;
+    space.volume_label = "Data";
+    space.is_whole_volume = true;
+
+    auto tree = hs::DiskTree::build(make_scan(true), space);
+    HS_EXPECT(tree != nullptr, "DiskTree::build returns non-null");
+    if (!tree) return;
+
+    const hs::u32 root_id = tree->root_id();
+    const auto& root = tree->node(root_id);
+
+    // 2. Root aggregation (hardlink dup NOT double-counted in allocated_size)
+    HS_EXPECT(root.allocated_size == 524288ULL + 204800ULL + 307200ULL + 4096ULL,
+              "Root allocated_size excludes hardlink duplicate");
+    HS_EXPECT(root.logical_size == 500000ULL + 500000ULL + 200000ULL + 300000ULL + 1000ULL,
+              "Root logical_size sums all files");
+    HS_EXPECT(root.file_count == 5u && root.folder_count == 3u,
+              "Root file_count == 5 and folder_count == 3");
+    HS_EXPECT(tree->used_raw_mft() && tree->access_denied_dirs() == 1u && tree->scan_ms() == 12.5,
+              "Tree preserves scan metadata");
+
+    // 3. Root children sorted descending, get_full_path_str, ext_stats
+    auto root_children = tree->children_of(root_id);
+    HS_EXPECT(root_children.size() == 2 &&
+              tree->name(root_children[0]) == "Games" &&
+              tree->name(root_children[1]) == "Docs",
+              "Root children sorted descending (Games before Docs)");
+
+    hs::u32 games_id = root_children[0];
+    hs::u32 docs_id = root_children[1];
+    hs::u32 dlc_id = hs::kInvalidId;
+    for (hs::u32 cid : tree->children_of(games_id)) {
+        if (tree->name(cid) == "DLC") { dlc_id = cid; break; }
+    }
+    HS_EXPECT(dlc_id != hs::kInvalidId, "Found DLC directory");
+    HS_EXPECT(tree->get_full_path_str(dlc_id) == "D:\\Games\\DLC",
+              "get_full_path_str(dlc_id) == D:\\Games\\DLC");
+    HS_EXPECT(tree->get_full_path_str(root_id) == "D:\\",
+              "get_full_path_str(root_id) == D:\\");
+
+    const auto& exts = tree->ext_stats();
+    HS_EXPECT(exts.size() == 3 &&
+              tree->ext_name(exts[0].ext_id) == "pak" &&
+              exts[0].allocated_size == 729088ULL &&
+              exts[0].file_count == 3u,
+              "ext_stats ranks pak first with 729088 allocated and 3 files");
+
+    // Verify files_by_size descending
+    HS_EXPECT(tree->files_by_size().size() == 5 &&
+              tree->name(tree->files_by_size()[0]) == "big.pak",
+              "files_by_size sorted descending with big.pak first");
+
+    // 4. Delete DLC subtree and compare against fresh DiskTree without DLC
+    const hs::DeletionDelta dlc_delta = tree->mark_deleted(dlc_id);
+    HS_EXPECT(dlc_delta.logical_freed == 500000ULL &&
+              dlc_delta.allocated_freed == 512000ULL &&
+              dlc_delta.files_removed == 2u &&
+              dlc_delta.folders_removed == 1u,
+              "mark_deleted(DLC) returns exact DeletionDelta");
+    HS_EXPECT(!tree->is_alive(dlc_id), "DLC marked dead");
+    HS_EXPECT(tree->space().used_bytes == 2000000ULL - 512000ULL &&
+              tree->space().free_bytes == 8000000ULL + 512000ULL,
+              "VolumeSpaceInfo updated after deletion");
+
+    auto fresh_no_dlc = hs::DiskTree::build(make_scan(false), space);
+    HS_EXPECT(fresh_no_dlc != nullptr, "Fresh DiskTree without DLC built");
+    if (fresh_no_dlc) {
+        const auto& fr = fresh_no_dlc->node(fresh_no_dlc->root_id());
+        const auto& cur_root = tree->node(root_id);
+        HS_EXPECT(cur_root.allocated_size == fr.allocated_size &&
+                  cur_root.logical_size == fr.logical_size &&
+                  cur_root.file_count == fr.file_count &&
+                  cur_root.folder_count == fr.folder_count,
+                  "Mutated root matches fresh DiskTree without DLC 100%");
+
+        bool ext_match = (tree->ext_stats().size() == fresh_no_dlc->ext_stats().size());
+        if (ext_match) {
+            for (size_t i = 0; i < tree->ext_stats().size(); ++i) {
+                const auto& a = tree->ext_stats()[i];
+                const auto& b = fresh_no_dlc->ext_stats()[i];
+                if (tree->ext_name(a.ext_id) != fresh_no_dlc->ext_name(b.ext_id) ||
+                    a.allocated_size != b.allocated_size ||
+                    a.logical_size != b.logical_size ||
+                    a.file_count != b.file_count ||
+                    a.color_idx != b.color_idx) {
+                    ext_match = false;
+                    break;
+                }
+            }
+        }
+        HS_EXPECT(ext_match, "Mutated ext_stats matches fresh DiskTree without DLC 100%");
+    }
+
+    // 5. Delete single file notes.txt -> Docs drops to 0 bytes, 0 files, txt disappears
+    hs::u32 notes_id = hs::kInvalidId;
+    for (hs::u32 cid : tree->children_of(docs_id)) {
+        if (tree->name(cid) == "notes.txt") { notes_id = cid; break; }
+    }
+    HS_EXPECT(notes_id != hs::kInvalidId, "Found notes.txt");
+    const hs::DeletionDelta notes_delta = tree->mark_deleted(notes_id);
+    HS_EXPECT(notes_delta.logical_freed == 1000ULL &&
+              notes_delta.allocated_freed == 4096ULL &&
+              notes_delta.files_removed == 1u &&
+              notes_delta.folders_removed == 0u,
+              "mark_deleted(notes.txt) delta exact");
+    HS_EXPECT(tree->node(docs_id).allocated_size == 0ULL &&
+              tree->node(docs_id).logical_size == 0ULL &&
+              tree->node(docs_id).file_count == 0u,
+              "Docs drops to 0 bytes and 0 files");
+    bool has_txt = false;
+    for (const auto& es : tree->ext_stats()) {
+        if (tree->ext_name(es.ext_id) == "txt") { has_txt = true; break; }
+    }
+    HS_EXPECT(!has_txt, "txt extension removed from ext_stats when file_count reaches 0");
+
+    // 6. Virtual system meta node cannot be deleted
+    const hs::u64 root_alloc_before_v = tree->node(root_id).allocated_size;
+    const hs::u32 v_id = tree->append_virtual_node("[系统保留 / 卷影副本]", 1048576ULL, hs::kDiskNodeSystemMeta);
+    HS_EXPECT(v_id != hs::kInvalidId &&
+              tree->node(v_id).is_virtual() &&
+              tree->node(v_id).is_system_meta() &&
+              tree->node(root_id).allocated_size == root_alloc_before_v + 1048576ULL,
+              "append_virtual_node adds virtual node to root");
+    const hs::DeletionDelta v_delta = tree->mark_deleted(v_id);
+    HS_EXPECT(v_delta.allocated_freed == 0ULL &&
+              v_delta.logical_freed == 0ULL &&
+              v_delta.files_removed == 0u &&
+              v_delta.folders_removed == 0u &&
+              tree->is_alive(v_id),
+              "mark_deleted refuses to delete virtual/system_meta node");
+
+    // 7. CSV export with UTF-8 BOM, RFC 4180 quoting (comma & quotes), and Chinese headers
+    {
+        hs::RawScanResult csv_scan;
+        csv_scan.volume.root_path = "E:";
+        csv_scan.root_frn = 1;
+        csv_scan.success = true;
+        hs::RawRecord f{};
+        f.frn = 2;
+        f.parent_frn = 1;
+        const std::string special_name = "sales, \"Q4\".csv";
+        f.name_off = csv_scan.names.append(special_name);
+        f.name_len = static_cast<hs::u16>(special_name.size());
+        f.file_size = 1234;
+        f.allocated_size = 4096;
+        f.is_dir = 0;
+        csv_scan.records.push_back(f);
+
+        auto csv_tree = hs::DiskTree::build(std::move(csv_scan), hs::VolumeSpaceInfo{});
+        HS_EXPECT(csv_tree != nullptr, "CSV test DiskTree built with synthesized root");
+        HS_EXPECT(csv_tree->node(csv_tree->root_id()).allocated_size == 4096ULL,
+                  "Synthesized root aggregates child file");
+
+        wchar_t tmp_dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring csv_path = std::wstring(tmp_dir) + L"hs_disk_tree_test.csv";
+        HS_EXPECT(csv_tree->export_tree_csv(csv_path), "export_tree_csv succeeds");
+
+        std::string content;
+        FILE* fp = _wfopen(csv_path.c_str(), L"rb");
+        if (fp) {
+            char buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+                content.append(buf, n);
+            }
+            std::fclose(fp);
+        }
+        DeleteFileW(csv_path.c_str());
+
+        HS_EXPECT(content.size() >= 3 &&
+                  static_cast<unsigned char>(content[0]) == 0xEF &&
+                  static_cast<unsigned char>(content[1]) == 0xBB &&
+                  static_cast<unsigned char>(content[2]) == 0xBF,
+                  "CSV starts with UTF-8 BOM");
+        HS_EXPECT(content.find("路径,类型,实际占用(字节),逻辑大小(字节),占比(%),文件数,目录数,修改时间") != std::string::npos,
+                  "CSV includes Chinese header");
+        HS_EXPECT(content.find("\"E:\\sales, \"\"Q4\"\".csv\"") != std::string::npos,
+                  "CSV properly quotes filename containing comma and quotes per RFC 4180");
+
+        const std::wstring nodes_csv_path = std::wstring(tmp_dir) + L"hs_disk_tree_nodes_test.csv";
+        HS_EXPECT(csv_tree->export_nodes_csv(nodes_csv_path, { csv_tree->files_by_size()[0] }),
+                  "export_nodes_csv succeeds");
+        DeleteFileW(nodes_csv_path.c_str());
+    }
+
+    // 8. Corrupted NTFS parent cycle breaking + palette determinism
+    {
+        hs::RawScanResult cyc_scan;
+        cyc_scan.volume.root_path = "F:";
+        cyc_scan.root_frn = 5;
+        cyc_scan.success = true;
+        auto push_cyc = [&](hs::u64 frn, hs::u64 pfrn, std::string_view nm, bool is_dir, hs::u64 alloc) {
+            hs::RawRecord r{};
+            r.frn = frn;
+            r.parent_frn = pfrn;
+            r.name_off = cyc_scan.names.append(nm);
+            r.name_len = static_cast<hs::u16>(nm.size());
+            r.is_dir = is_dir ? 1 : 0;
+            r.file_size = alloc;
+            r.allocated_size = alloc;
+            cyc_scan.records.push_back(r);
+        };
+        push_cyc(100, 101, "LoopA", true, 0);
+        push_cyc(101, 100, "LoopB", true, 0);
+        push_cyc(102, 101, "in_cycle.bin", false, 8192);
+
+        auto cyc_tree = hs::DiskTree::build(std::move(cyc_scan), hs::VolumeSpaceInfo{});
+        HS_EXPECT(cyc_tree != nullptr &&
+                  cyc_tree->node(cyc_tree->root_id()).allocated_size == 8192ULL &&
+                  cyc_tree->node(cyc_tree->root_id()).file_count == 1u &&
+                  cyc_tree->node(cyc_tree->root_id()).folder_count == 2u,
+                  "Parent cycle broken and all nodes aggregated into root");
+
+        HS_EXPECT(hs::DiskTree::classify_ext_color("mp4") == hs::DiskTree::classify_ext_color("mkv") &&
+                  hs::DiskTree::classify_ext_color("mp4") != hs::DiskTree::classify_ext_color("pak") &&
+                  hs::DiskTree::classify_ext_color("") == 15u &&
+                  hs::DiskTree::palette_rgb(0, true) != hs::DiskTree::palette_rgb(0, false),
+                  "Palette and extension color classification are deterministic");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1040,6 +1315,7 @@ int main() {
     test_regex_engine();
     test_database_query_and_persistence();
     test_updater_json_and_semver();
+    test_disk_tree_aggregation_and_deduction();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);
