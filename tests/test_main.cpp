@@ -604,6 +604,88 @@ void test_mft_allocated_and_hardlinks() {
         HS_EXPECT(def_alloc_sum == 0, "DirScanner default options keep allocated_size == 0");
         HS_EXPECT(one_alloc == 4096 && zero_alloc == 0, "DirScanner track_allocated rounds 1B->4096 and 0B->0");
     }
+
+    // 7. Real-world NTFS FRN 8 ($BadClus) named "$Bad" stream: unflagged 100% sparse full-volume run!
+    {
+        auto rec = init_mft_rec(8);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 3, L"$BadClus");
+
+        // Unnamed resident 0-byte $DATA
+        {
+            auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+            a->type = hs::kAttrData;
+            a->length = 24;
+            a->non_resident = 0;
+            a->name_length = 0;
+            a->resident.value_length = 0;
+            a->resident.value_offset = 24;
+            off += a->length;
+        }
+        // Named "$Bad" non-resident $DATA with flags=0, compression_unit=0, allocated_size=952GB, 100% sparse data run
+        {
+            const wchar_t bad_name[] = L"$Bad";
+            auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+            a->type = hs::kAttrData;
+            a->length = 80;
+            a->non_resident = 1;
+            a->name_length = 4;
+            a->name_offset = 64;
+            a->flags = 0; // NTFS does NOT set ATTR_FLAG_SPARSE on $BadClus:$Bad!
+            a->non_res.lowest_vcn = 0;
+            a->non_res.highest_vcn = 249274367ULL;
+            a->non_res.data_runs_offset = 72;
+            a->non_res.compression_unit = 0;
+            a->non_res.allocated_size = 249274368ULL * 4096ULL; // ~951 GB
+            a->non_res.data_size      = 249274368ULL * 4096ULL;
+            std::memcpy(rec.data() + off + 64, bad_name, 8);
+            // Data run: header=0x04 (len=4 bytes, off=0 bytes -> SPARSE!), cluster_len=249274368, end=0x00
+            const hs::u8 runs[] = { 0x04, 0x00, 0xA0, 0xDB, 0x0E, 0x00 };
+            std::memcpy(rec.data() + off + 72, runs, sizeof(runs));
+            off += a->length;
+        }
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 8, parsed, 4096), "$BadClus record parses");
+        HS_EXPECT(parsed.data_size == 0ULL && parsed.allocated_size == 0ULL,
+                  "Healthy $BadClus:$Bad sparse stream reports 0 B allocated instead of full volume size");
+    }
+
+    // 7b. FRN 8 ($BadClus) with 3 actual physical bad clusters amidst sparse volume runs
+    {
+        auto rec = init_mft_rec(8);
+        hs::u32 off = 56;
+        append_si(rec, off);
+        append_fn(rec, off, 5, 3, L"$BadClus");
+
+        const wchar_t bad_name[] = L"$Bad";
+        auto* a = reinterpret_cast<hs::MftAttrHeader*>(rec.data() + off);
+        a->type = hs::kAttrData;
+        a->length = 88;
+        a->non_resident = 1;
+        a->name_length = 4;
+        a->name_offset = 64;
+        a->flags = 0;
+        a->non_res.lowest_vcn = 0;
+        a->non_res.highest_vcn = 34ULL;
+        a->non_res.data_runs_offset = 72;
+        a->non_res.compression_unit = 0;
+        a->non_res.allocated_size = 35ULL * 4096ULL;
+        a->non_res.data_size      = 35ULL * 4096ULL;
+        std::memcpy(rec.data() + off + 64, bad_name, 8);
+        // 16 sparse + 3 real at LCN 32 + 16 sparse + terminator
+        const hs::u8 runs[] = { 0x01, 0x10, 0x11, 0x03, 0x20, 0x01, 0x10, 0x00 };
+        std::memcpy(rec.data() + off + 72, runs, sizeof(runs));
+        off += a->length;
+        *reinterpret_cast<hs::u32*>(rec.data() + off) = hs::kAttrEnd;
+
+        hs::ParsedMftRecord parsed;
+        HS_EXPECT(hs::parse_mft_record(rec.data(), 1024, 512, 8, parsed, 4096), "$BadClus with bad sectors parses");
+        HS_EXPECT(parsed.allocated_size == 3ULL * 4096ULL,
+                  "$BadClus with 3 physical bad clusters counts only non-sparse clusters (12288 B)");
+    }
 }
 
 void test_regex_engine() {

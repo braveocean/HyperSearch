@@ -153,7 +153,33 @@ bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
                 if (comp_or_sparse) {
                     out.is_compressed_or_sparse = true;
                 }
-                if (attr->non_res.lowest_vcn == 0) {
+                const bool is_badclus = (record_index == 8ULL || out.base_record_num == 8ULL);
+                const bool has_data_runs = (attr->non_res.data_runs_offset >= 64 &&
+                                            attr->non_res.data_runs_offset < attr->length &&
+                                            offset + attr->non_res.data_runs_offset < record_size);
+                const bool first_run_sparse =
+                    has_data_runs &&
+                    record_buf[offset + attr->non_res.data_runs_offset] != 0u &&
+                    ((record_buf[offset + attr->non_res.data_runs_offset] & 0xF0u) == 0u);
+
+                if (is_badclus) {
+                    // NTFS FRN 8 ($BadClus:$Bad) spans the entire volume as an unflagged sparse stream
+                    // (flags == 0, compression_unit == 0). Count ONLY real non-sparse bad clusters!
+                    if (has_data_runs) {
+                        std::vector<MftExtent> extents;
+                        decode_data_runs(record_buf + offset + attr->non_res.data_runs_offset,
+                                         attr->length - attr->non_res.data_runs_offset,
+                                         extents);
+                        for (const auto& ex : extents) {
+                            if (ex.sparse) {
+                                out.is_compressed_or_sparse = true;
+                            } else {
+                                out.allocated_size += ex.cluster_count * clus_sz;
+                            }
+                        }
+                    }
+                    out.has_allocated = true;
+                } else if (attr->non_res.lowest_vcn == 0) {
                     const bool has_compressed_size_field =
                         comp_or_sparse &&
                         attr->non_res.data_runs_offset >= 72 &&
@@ -164,15 +190,15 @@ bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
                         u64 comp_sz = 0;
                         std::memcpy(&comp_sz, record_buf + offset + 64, sizeof(comp_sz));
                         out.allocated_size += comp_sz;
-                    } else if (comp_or_sparse &&
-                               attr->non_res.data_runs_offset >= 64 &&
-                               attr->non_res.data_runs_offset < attr->length) {
+                    } else if ((comp_or_sparse || first_run_sparse) && has_data_runs) {
                         std::vector<MftExtent> extents;
                         decode_data_runs(record_buf + offset + attr->non_res.data_runs_offset,
                                          attr->length - attr->non_res.data_runs_offset,
                                          extents);
                         for (const auto& ex : extents) {
-                            if (!ex.sparse) {
+                            if (ex.sparse) {
+                                out.is_compressed_or_sparse = true;
+                            } else {
                                 out.allocated_size += ex.cluster_count * clus_sz;
                             }
                         }
@@ -502,6 +528,12 @@ RawScanResult MftRawReader::scan_volume(
                     rr.name_len = static_cast<u16>(vol.root_path.size());
                     frn_to_first_idx.insert_or_assign(5, static_cast<u32>(result.records.size()));
                     result.records.push_back(rr);
+                    continue;
+                }
+
+                // Skip empty 0-byte NTFS internal metadata files (e.g. healthy $BadClus, $Volume)
+                if (opts.include_system_meta && rec_idx < 16 && rec_idx != 5 && !parsed.is_dir &&
+                    parsed.allocated_size == 0 && parsed.data_size == 0) {
                     continue;
                 }
 
