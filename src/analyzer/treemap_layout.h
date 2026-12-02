@@ -15,10 +15,10 @@ struct TreemapRect {
 };
 
 struct TreemapOptions {
-    int   max_depth      = 4;
-    float min_rect_area  = 16.0f;
-    float tiny_item_area = 4.0f;
-    int   max_rects      = 25000;
+    int   max_depth      = 24;
+    float min_rect_area  = 9.0f;
+    float tiny_item_area = 3.0f;
+    int   max_rects      = 60000;
 };
 
 // Pure geometric Bruls-Huizing-van Wijk Squarified Treemap layout.

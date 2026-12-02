@@ -120,42 +120,60 @@ struct CsvWriter {
     }
 };
 
-constexpr std::array<u32, 16> kDarkPalette = {
-    0x00E05260u, // 0: Video (Coral Crimson)
-    0x00E88B38u, // 1: Archive / Disk Image (Warm Amber)
-    0x009B6BDFu, // 2: Game Assets (Rich Violet)
-    0x004D8CE8u, // 3: Executables & Libraries (Cobalt Blue)
-    0x003DB87Au, // 4: Images & Textures (Emerald Green)
-    0x002CB5B8u, // 5: Audio (Bright Teal)
-    0x004DAEE8u, // 6: Documents (Sky Blue)
-    0x0080C342u, // 7: Code & Config (Fresh Lime)
-    0x00D9AE38u, // 8: Databases, Logs & Binaries (Warm Gold)
-    0x00DC64A8u, // 9: 3D, CAD & Fonts (Rose Magenta)
-    0x006E78E8u, // 10: Other 0 (Periwinkle Indigo)
-    0x00E8724Eu, // 11: Other 1 (Terracotta)
-    0x004AC49Bu, // 12: Other 2 (Seafoam Mint)
-    0x00BA7CE2u, // 13: Other 3 (Orchid)
-    0x006EA5D8u, // 14: Other 4 (Steel Azure)
-    0x007E8894u, // 15: No Extension / Neutral (Cool Slate)
+constexpr std::array<u32, DiskTree::kPaletteSize> kDarkPalette = {
+    0x00E54858u, //  0: Video (Crimson Red)
+    0x003B82F6u, //  1: Shared Libraries .dll/.so (Royal Blue)
+    0x0022C55Eu, //  2: Images & Textures (Emerald Green)
+    0x00F97316u, //  3: Disk Images & VMs (Vivid Orange)
+    0x00A855F7u, //  4: AI/ML Models & Game Assets (Electric Purple)
+    0x00EC4899u, //  5: Executables & Installers (Hot Magenta)
+    0x0006B6D4u, //  6: Audio (Bright Cyan)
+    0x00EAB308u, //  7: Archives & Packages (Golden Yellow)
+    0x0084CC16u, //  8: Code & Scripts (Fresh Lime)
+    0x00FB7185u, //  9: System Drivers & Debug Symbols (Warm Coral)
+    0x006366F1u, // 10: Databases (Vivid Indigo)
+    0x0014B8A6u, // 11: Documents & Ebooks (Vibrant Teal)
+    0x00F43F5Eu, // 12: 3D Models, CAD & Fonts (Bright Rose)
+    0x00F59E0Bu, // 13: Binary & Data Blobs (Rich Amber)
+    0x008B5CF6u, // 14: Static Libs & Build Intermediates (Bright Violet)
+    0x0038BDF8u, // 15: Config, Web & Logs (Vivid Sky Blue)
+    0x0010B981u, // 16: Extra Rainbow 0 (Spring Green)
+    0x00FB923Cu, // 17: Extra Rainbow 1 (Tangerine)
+    0x00D946EFu, // 18: Extra Rainbow 2 (Fuchsia)
+    0x0060A5FAu, // 19: Extra Rainbow 3 (Azure)
+    0x00A3E635u, // 20: Extra Rainbow 4 (Chartreuse)
+    0x00F87171u, // 21: Extra Rainbow 5 (Salmon)
+    0x002DD4BFu, // 22: Extra Rainbow 6 (Aquamarine)
+    0x00FACC15u, // 23: Extra Rainbow 7 (Sunflower)
+    0x007C8999u, // 24: No Extension ONLY (Cool Slate)
 };
 
-constexpr std::array<u32, 16> kLightPalette = {
-    0x00D13848u, // 0: Video
-    0x00D9721Cu, // 1: Archive / Disk Image
-    0x007E49C9u, // 2: Game Assets
-    0x002E6FD1u, // 3: Executables & Libraries
-    0x0024995Eu, // 4: Images & Textures
-    0x001B9598u, // 5: Audio
-    0x002A8ECAu, // 6: Documents
-    0x005FA327u, // 7: Code & Config
-    0x00BC8F1Au, // 8: Databases, Logs & Binaries
-    0x00C2448Cu, // 9: 3D, CAD & Fonts
-    0x00525CD1u, // 10: Other 0
-    0x00D15734u, // 11: Other 1
-    0x002BA17Au, // 12: Other 2
-    0x009B59C7u, // 13: Other 3
-    0x004A84BDu, // 14: Other 4
-    0x0066707Cu, // 15: No Extension / Neutral
+constexpr std::array<u32, DiskTree::kPaletteSize> kLightPalette = {
+    0x00DC3545u, //  0: Video
+    0x002563EBu, //  1: Shared Libraries
+    0x0016A34Au, //  2: Images & Textures
+    0x00EA580Cu, //  3: Disk Images & VMs
+    0x009333EAu, //  4: AI/ML Models & Game Assets
+    0x00DB2777u, //  5: Executables & Installers
+    0x000891B2u, //  6: Audio
+    0x00CA8A04u, //  7: Archives & Packages
+    0x0065A30Du, //  8: Code & Scripts
+    0x00E11D48u, //  9: System Drivers & Debug Symbols
+    0x004F46E5u, // 10: Databases
+    0x000D9488u, // 11: Documents & Ebooks
+    0x00BE123Cu, // 12: 3D Models, CAD & Fonts
+    0x00D97706u, // 13: Binary & Data Blobs
+    0x007C3AEDu, // 14: Static Libs & Build Intermediates
+    0x000284C7u, // 15: Config, Web & Logs
+    0x00059669u, // 16: Extra Rainbow 0
+    0x00C2410Cu, // 17: Extra Rainbow 1
+    0x00C026D3u, // 18: Extra Rainbow 2
+    0x001D4ED8u, // 19: Extra Rainbow 3
+    0x004D7C0Fu, // 20: Extra Rainbow 4
+    0x00B91C1Cu, // 21: Extra Rainbow 5
+    0x000F766Eu, // 22: Extra Rainbow 6
+    0x00A16207u, // 23: Extra Rainbow 7
+    0x0064748Bu, // 24: No Extension ONLY
 };
 
 bool in_list(std::string_view s, std::initializer_list<std::string_view> list) noexcept {
@@ -655,12 +673,12 @@ bool DiskTree::export_nodes_csv(const std::wstring& path, const std::vector<u32>
 }
 
 u32 DiskTree::palette_rgb(u8 color_idx, bool dark_theme) noexcept {
-    const u8 idx = static_cast<u8>(color_idx & 0x0Fu);
+    const u8 idx = (color_idx < kPaletteSize) ? color_idx : kNoExtColorIdx;
     return dark_theme ? kDarkPalette[idx] : kLightPalette[idx];
 }
 
 u8 DiskTree::classify_ext_color(std::string_view ext_lower) noexcept {
-    if (ext_lower.empty()) return 15u;
+    if (ext_lower.empty()) return kNoExtColorIdx;
 
     char low_buf[32];
     std::string_view ext = ext_lower;
@@ -680,54 +698,78 @@ u8 DiskTree::classify_ext_color(std::string_view ext_lower) noexcept {
         }
     }
 
-    // 0: Video
+    // 0: Video (Crimson Red)
     if (in_list(ext, { "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "m2ts", "vob", "3gp", "rmvb" })) {
         return 0u;
     }
-    // 1: Archive & Disk Images
-    if (in_list(ext, { "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "vhd", "vhdx", "vmdk", "cab", "wim", "esd", "dmg" })) {
+    // 1: Shared Libraries (Royal Blue)
+    if (in_list(ext, { "dll", "so", "dylib", "ocx", "cpl", "drv" })) {
         return 1u;
     }
-    // 2: Game Assets & Packages
-    if (in_list(ext, { "pak", "uasset", "umap", "upk", "unity3d", "asset", "bundle", "vpk", "gcf", "bsa", "ba2", "rpf", "wad", "cas", "sb", "toc", "utoc", "ucas" })) {
+    // 2: Images & Textures (Emerald Green)
+    if (in_list(ext, { "png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "tif", "psd", "tga", "dds", "exr", "hdr", "cr2", "nef", "svg", "ico", "heic", "avif" })) {
         return 2u;
     }
-    // 3: Executables & Libraries
-    if (in_list(ext, { "exe", "dll", "sys", "msi", "msix", "appx", "bat", "cmd", "ps1", "com", "scr", "so", "dylib", "lib", "a", "pdb" })) {
+    // 3: Disk Images & Virtual Machines (Vivid Orange)
+    if (in_list(ext, { "vhdx", "vhd", "vmdk", "iso", "img", "wim", "esd", "dmg", "qcow2", "vdi", "ova", "ovf" })) {
         return 3u;
     }
-    // 4: Images & Textures
-    if (in_list(ext, { "png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "tif", "psd", "tga", "dds", "exr", "hdr", "raw", "cr2", "nef", "svg", "ico", "heic", "avif" })) {
+    // 4: AI/ML Models & Game Assets (Electric Purple)
+    if (in_list(ext, { "safetensors", "gguf", "onnx", "pt", "pth", "ckpt", "weights", "pak", "uasset", "umap", "upk", "unity3d", "asset", "bundle", "vpk", "gcf", "bsa", "ba2", "rpf", "wad", "cas", "sb", "toc", "utoc", "ucas" })) {
         return 4u;
     }
-    // 5: Audio
-    if (in_list(ext, { "mp3", "flac", "wav", "aac", "ogg", "opus", "wma", "m4a", "aiff", "alac", "mid", "midi" })) {
+    // 5: Executables & Installers (Hot Magenta)
+    if (in_list(ext, { "exe", "msi", "msix", "appx", "com", "scr", "msp", "msu" })) {
         return 5u;
     }
-    // 6: Documents & Ebooks
-    if (in_list(ext, { "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp", "csv", "epub", "mobi", "chm" })) {
+    // 6: Audio (Bright Cyan)
+    if (in_list(ext, { "mp3", "flac", "wav", "aac", "ogg", "opus", "wma", "m4a", "aiff", "alac", "mid", "midi" })) {
         return 6u;
     }
-    // 7: Code & Config
-    if (in_list(ext, { "cpp", "c", "h", "hpp", "cc", "cxx", "cs", "java", "py", "js", "ts", "tsx", "jsx", "rs", "go", "rb", "php", "swift", "kt", "lua", "hlsl", "glsl", "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "cmake" })) {
+    // 7: Archives & Packages (Golden Yellow)
+    if (in_list(ext, { "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "vsix", "nupkg", "jar", "war", "whl", "apk", "ipa", "deb", "rpm" })) {
         return 7u;
     }
-    // 8: Databases, Logs & Binary Data
-    if (in_list(ext, { "db", "sqlite", "sqlite3", "mdf", "ldf", "bak", "log", "dmp", "etl", "tmp", "cache", "bin", "dat", "idx" })) {
+    // 8: Code & Scripts (Fresh Lime)
+    if (in_list(ext, { "cpp", "c", "h", "hpp", "cc", "cxx", "cs", "java", "py", "js", "ts", "tsx", "jsx", "rs", "go", "rb", "php", "swift", "kt", "lua", "hlsl", "glsl", "bat", "cmd", "ps1", "sh", "cmake" })) {
         return 8u;
     }
-    // 9: 3D Models, CAD & Fonts
-    if (in_list(ext, { "fbx", "obj", "gltf", "glb", "blend", "max", "ma", "mb", "stl", "step", "dwg", "dxf", "ttf", "otf", "woff", "woff2" })) {
+    // 9: System Drivers & Debug Symbols (Warm Coral)
+    if (in_list(ext, { "sys", "pdb", "dmp", "mdmp", "etl", "evtx", "cat" })) {
         return 9u;
     }
+    // 10: Databases (Vivid Indigo)
+    if (in_list(ext, { "db", "sqlite", "sqlite3", "mdf", "ldf", "edb", "mdb", "accdb", "ldb", "sst" })) {
+        return 10u;
+    }
+    // 11: Documents & Ebooks (Vibrant Teal)
+    if (in_list(ext, { "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp", "csv", "epub", "mobi", "chm" })) {
+        return 11u;
+    }
+    // 12: 3D Models, CAD & Fonts (Bright Rose)
+    if (in_list(ext, { "fbx", "gltf", "glb", "blend", "max", "ma", "mb", "stl", "step", "dwg", "dxf", "ttf", "otf", "woff", "woff2" })) {
+        return 12u;
+    }
+    // 13: Binary & Data Blobs (Rich Amber)
+    if (in_list(ext, { "bin", "dat", "raw", "idx", "cache", "blob", "data" })) {
+        return 13u;
+    }
+    // 14: Static Libs & Build Intermediates (Bright Violet)
+    if (in_list(ext, { "lib", "obj", "a", "o", "pch", "ilk", "exp", "res", "ipch", "tlog" })) {
+        return 14u;
+    }
+    // 15: Config, Web & Logs (Vivid Sky Blue)
+    if (in_list(ext, { "json", "xml", "yaml", "yml", "toml", "ini", "cfg", "log", "html", "htm", "css", "tmp", "bak", "old" })) {
+        return 15u;
+    }
 
-    // Deterministic FNV-1a spread across slots 0..14 (leaving slot 15 neutral for empty ext)
+    // Deterministic FNV-1a spread across all 24 vivid rainbow slots (0..23; NEVER gray slot 24!)
     u32 h = 2166136261u;
     for (unsigned char ch : ext) {
         h ^= static_cast<u32>(ascii_lower(static_cast<char>(ch)));
         h *= 16777619u;
     }
-    return static_cast<u8>(h % 15u);
+    return static_cast<u8>(h % 24u);
 }
 
 void DiskTree::sort_child_range(u32 first_child, u32 child_count) noexcept {

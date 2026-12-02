@@ -2577,6 +2577,13 @@ void DiskAnalyzerWindow::on_tree_click(const NMITEMACTIVATE* nmia) {
     if (ht.iItem < 0 || static_cast<size_t>(ht.iItem) >= tree_rows_.size()) return;
 
     const VisibleRow& vr = tree_rows_[static_cast<size_t>(ht.iItem)];
+    treemap_.set_selected_node(vr.node_id);
+    if (tree_->is_alive(vr.node_id)) {
+        tree_->get_full_path(vr.node_id, path_scratch_);
+        const DiskNode& dn = tree_->node(vr.node_id);
+        const u64 sz = (dn.allocated_size > 0) ? dn.allocated_size : dn.logical_size;
+        set_status_message(L"已选中: " + utf8_to_utf16(path_scratch_) + L" (" + format_size_wstr(sz) + L")");
+    }
     if (ht.iSubItem == 0 && has_alive_children(vr.node_id)) {
         RECT rc{};
         ListView_GetItemRect(lv_tree_, ht.iItem, &rc, LVIR_BOUNDS);

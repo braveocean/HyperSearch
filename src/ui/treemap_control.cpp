@@ -366,6 +366,31 @@ bool TreemapControl::find_node_bounds(u32 target_node_id, RECT& out_rc) const no
                     ++steps;
                 }
             }
+            if (!found) {
+                // Pass 3: target_node_id was too small/deep to get its own rect (coalesced into an
+                // ancestor's grouped tail or un-subdivided directory). Walk up ancestors to highlight
+                // its exact enclosing tile so every tree selection produces a visible border!
+                u32 anc = tree_->node(target_node_id).parent;
+                u32 steps = 0;
+                while (anc != kInvalidId && anc < ncount && steps < 64u) {
+                    // Prefer the ancestor's grouped tiny-tail tile if present
+                    for (const TreemapRect& r : rects_) {
+                        if (r.is_grouped && r.node_id == anc) {
+                            expand(r);
+                        }
+                    }
+                    if (found) break;
+                    // Otherwise highlight the ancestor's own container/leaf tile
+                    for (const TreemapRect& r : rects_) {
+                        if (!r.is_grouped && r.node_id == anc) {
+                            expand(r);
+                        }
+                    }
+                    if (found || anc == drill_root_) break;
+                    anc = tree_->node(anc).parent;
+                    ++steps;
+                }
+            }
         }
     }
 
@@ -433,18 +458,54 @@ void TreemapControl::paint(HDC hdc) {
         DrawTextW(out_dc, hint, -1, &hint_rc, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(out_dc, old_font);
     } else {
-        // 1. Selected node overlay (crisp 2px bright gold frame)
+        // 1. Selected node overlay (high-contrast WizTree-style neon yellow + dark double-halo frame)
         RECT sel_rc{};
         if (selected_node_ != kInvalidId && find_node_bounds(selected_node_, sel_rc)) {
-            const COLORREF gold = dark ? RGB(255, 212, 64) : RGB(245, 158, 11);
-            HBRUSH br_sel = CreateSolidBrush(gold);
-            FrameRect(out_dc, &sel_rc, br_sel);
-            RECT inner = sel_rc;
-            InflateRect(&inner, -1, -1);
-            if (inner.right > inner.left && inner.bottom > inner.top) {
-                FrameRect(out_dc, &inner, br_sel);
+            // Clamp to viewport and guarantee at least a 6x6 visible highlight box for tiny tiles
+            sel_rc.left   = std::clamp(sel_rc.left,   0L, static_cast<LONG>(cw));
+            sel_rc.top    = std::clamp(sel_rc.top,    0L, static_cast<LONG>(ch));
+            sel_rc.right  = std::clamp(sel_rc.right,  0L, static_cast<LONG>(cw));
+            sel_rc.bottom = std::clamp(sel_rc.bottom, 0L, static_cast<LONG>(ch));
+            constexpr LONG kMinHighlight = 6;
+            if (sel_rc.right - sel_rc.left < kMinHighlight && cw >= kMinHighlight) {
+                const LONG cx = (sel_rc.left + sel_rc.right) / 2;
+                sel_rc.left  = std::clamp(cx - kMinHighlight / 2, 0L, static_cast<LONG>(cw) - kMinHighlight);
+                sel_rc.right = sel_rc.left + kMinHighlight;
             }
-            DeleteObject(br_sel);
+            if (sel_rc.bottom - sel_rc.top < kMinHighlight && ch >= kMinHighlight) {
+                const LONG cy = (sel_rc.top + sel_rc.bottom) / 2;
+                sel_rc.top    = std::clamp(cy - kMinHighlight / 2, 0L, static_cast<LONG>(ch) - kMinHighlight);
+                sel_rc.bottom = sel_rc.top + kMinHighlight;
+            }
+
+            if (sel_rc.right > sel_rc.left && sel_rc.bottom > sel_rc.top) {
+                HBRUSH br_halo = CreateSolidBrush(RGB(16, 16, 16));
+                HBRUSH br_sel  = CreateSolidBrush(RGB(255, 238, 0));
+
+                // Outer 1px dark contrast halo
+                FrameRect(out_dc, &sel_rc, br_halo);
+
+                // Inner 2px blazing yellow frame
+                RECT r1 = sel_rc;
+                InflateRect(&r1, -1, -1);
+                if (r1.right > r1.left && r1.bottom > r1.top) {
+                    FrameRect(out_dc, &r1, br_sel);
+                }
+                RECT r2 = r1;
+                InflateRect(&r2, -1, -1);
+                if (r2.right > r2.left && r2.bottom > r2.top) {
+                    FrameRect(out_dc, &r2, br_sel);
+                }
+                // Inner 1px dark contrast hairline when tile has room
+                RECT r3 = r2;
+                InflateRect(&r3, -1, -1);
+                if (r3.right - r3.left >= 4 && r3.bottom - r3.top >= 4) {
+                    FrameRect(out_dc, &r3, br_halo);
+                }
+
+                DeleteObject(br_sel);
+                DeleteObject(br_halo);
+            }
         }
 
         // 2. Hovered tile overlay + opposite-corner tooltip banner

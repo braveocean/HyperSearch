@@ -93,7 +93,10 @@ public:
     bool export_tree_csv(const std::wstring& path, u32 root_node = kInvalidId) const;
     bool export_nodes_csv(const std::wstring& path, const std::vector<u32>& node_ids) const;
 
-    // 16-color deterministic palette (0x00RRGGBB) shared by Extension Panel and Treemap
+    static constexpr u8 kPaletteSize   = 25u; // 0..23 vivid rainbow hues + 24 neutral no-extension
+    static constexpr u8 kNoExtColorIdx = 24u;
+
+    // 25-color deterministic WizTree-style rainbow palette (0x00RRGGBB) shared by Extension Panel and Treemap
     [[nodiscard]] static u32 palette_rgb(u8 color_idx, bool dark_theme) noexcept;
     [[nodiscard]] static u8 classify_ext_color(std::string_view ext_lower) noexcept;
 

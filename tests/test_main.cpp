@@ -1305,9 +1305,12 @@ void test_disk_tree_aggregation_and_deduction() {
 
         HS_EXPECT(hs::DiskTree::classify_ext_color("mp4") == hs::DiskTree::classify_ext_color("mkv") &&
                   hs::DiskTree::classify_ext_color("mp4") != hs::DiskTree::classify_ext_color("pak") &&
-                  hs::DiskTree::classify_ext_color("") == 15u &&
+                  hs::DiskTree::classify_ext_color("dll") != hs::DiskTree::classify_ext_color("exe") &&
+                  hs::DiskTree::classify_ext_color("safetensors") != hs::DiskTree::kNoExtColorIdx &&
+                  hs::DiskTree::classify_ext_color("vhdx") != hs::DiskTree::classify_ext_color("zip") &&
+                  hs::DiskTree::classify_ext_color("") == hs::DiskTree::kNoExtColorIdx &&
                   hs::DiskTree::palette_rgb(0, true) != hs::DiskTree::palette_rgb(0, false),
-                  "Palette and extension color classification are deterministic");
+                  "Palette and extension color classification are deterministic and vivid");
     }
 }
 
@@ -2144,7 +2147,7 @@ void test_treemap_layout_invariants() {
         }
     }
 
-    // 4. Depth bounding (6 nested dirs with default max_depth == 4 -> depths strictly < 4)
+    // 4. Deep nesting subdivision (default max_depth=24 reaches depth 6 file) + explicit max_depth=4 cap
     {
         hs::RawScanResult scan = make_base_scan();
         push_rec(scan, 5, 5, "D:", true, 0, 0);
@@ -2156,15 +2159,32 @@ void test_treemap_layout_invariants() {
             push_rec(scan, dir_frn, parent, dname, true, 0, 0);
             parent = dir_frn;
         }
-        push_rec(scan, 99, parent, "deep.bin", false, 10485760ULL, 10485760ULL);
+        push_rec(scan, 99, parent, "deep.mp4", false, 10485760ULL, 10485760ULL);
 
         hs::VolumeSpaceInfo space{};
         auto tree = hs::DiskTree::build(std::move(scan), space);
         HS_EXPECT(tree != nullptr, "Treemap deep-nesting DiskTree built");
         if (tree) {
+            // Default options subdivide deep paths (like C:\Users\name\AppData\Local\Temp\...) down to files!
+            std::vector<hs::TreemapRect> deep_rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, deep_rects);
+            bool found_deep_file = false;
+            for (const auto& r : deep_rects) {
+                if (!r.is_dir && !r.is_grouped && tree->name(r.node_id) == "deep.mp4") {
+                    found_deep_file = (r.color_idx == hs::DiskTree::classify_ext_color("mp4"));
+                }
+            }
+            HS_EXPECT(found_deep_file,
+                      "Default TreemapOptions subdivides 6+ deep folders down to individual colored files");
+            verify_layout_invariants(deep_rects, 800.0f, 300.0f,
+                                     "Deep-nesting default rects finite and within 800x300");
+
+            // Explicit max_depth=4 strictly bounds depth < 4 and collapsed dir inherits dominant file color (not gray!)
+            hs::TreemapOptions capped{};
+            capped.max_depth = 4;
             std::vector<hs::TreemapRect> rects;
-            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects);
-            HS_EXPECT(!rects.empty(), "Deep-nesting tree produces bounded treemap rects");
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects, capped);
+            HS_EXPECT(!rects.empty(), "Capped deep-nesting tree produces bounded treemap rects");
             bool depth_ok = true;
             for (const auto& r : rects) {
                 if (r.depth >= 4u) {
@@ -2172,9 +2192,11 @@ void test_treemap_layout_invariants() {
                     break;
                 }
             }
-            HS_EXPECT(depth_ok, "Default max_depth=4 bounds treemap depth strictly < 4");
+            HS_EXPECT(depth_ok, "Explicit max_depth=4 bounds treemap depth strictly < 4");
+            HS_EXPECT(rects.back().color_idx == hs::DiskTree::classify_ext_color("mp4"),
+                      "Un-subdivided directory inherits dominant child's vivid color instead of flat gray");
             verify_layout_invariants(rects, 800.0f, 300.0f,
-                                     "Deep-nesting rects finite and within 800x300");
+                                     "Capped deep-nesting rects finite and within 800x300");
         }
     }
 }

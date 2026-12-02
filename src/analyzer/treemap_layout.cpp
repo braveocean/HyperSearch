@@ -10,7 +10,7 @@ namespace {
 struct LayoutItem {
     u32    node_id    = kInvalidId;
     double weight     = 0.0;
-    u8     color_idx  = 15;
+    u8     color_idx  = DiskTree::kNoExtColorIdx;
     bool   is_dir     = false;
     bool   is_grouped = false;
 };
@@ -55,7 +55,7 @@ public:
             it.node_id = cid;
             it.weight = w;
             it.is_dir = cn.is_dir();
-            it.color_idx = cn.is_dir() ? u8{15} : tree_.ext_color_index(cn.ext_id);
+            it.color_idx = cn.is_dir() ? dominant_color_of(cid) : tree_.ext_color_index(cn.ext_id);
             items.push_back(it);
             total_weight += w;
         }
@@ -82,6 +82,7 @@ public:
             }
             if (split_idx < items.size()) {
                 double tiny_sum = 0.0;
+                const u8 tail_color = items[split_idx].color_idx;
                 for (size_t i = split_idx; i < items.size(); ++i) {
                     tiny_sum += items[i].weight;
                 }
@@ -89,7 +90,7 @@ public:
                 LayoutItem grouped{};
                 grouped.node_id = dir_id;
                 grouped.weight = tiny_sum;
-                grouped.color_idx = 15u;
+                grouped.color_idx = tail_color;
                 grouped.is_dir = false;
                 grouped.is_grouped = true;
                 auto pos = std::lower_bound(items.begin(), items.end(), grouped.weight,
@@ -122,7 +123,7 @@ public:
                 gr.y0 = ry0;
                 gr.x1 = rx1;
                 gr.y1 = ry1;
-                gr.color_idx = 15u;
+                gr.color_idx = items[idx].color_idx;
                 gr.depth = static_cast<u8>(depth);
                 gr.is_dir = false;
                 gr.is_grouped = true;
@@ -224,6 +225,32 @@ private:
         return static_cast<double>(use_logical_ ? n.logical_size : n.allocated_size);
     }
 
+    [[nodiscard]] u8 dominant_color_of(u32 dir_id) const noexcept {
+        // Walk largest alive child down to a file so collapsed small directories inherit
+        // a real representative file-type color instead of flat gray.
+        u32 cur = dir_id;
+        for (int hops = 0; hops < 12; ++hops) {
+            const auto children = tree_.children_of(cur);
+            u32 best_child = kInvalidId;
+            for (u32 cid : children) {
+                if (cid < tree_.node_count() && tree_.is_alive(cid) && weight_of(tree_.node(cid)) > 0.0) {
+                    best_child = cid;
+                    break; // children_of is already sorted DESC by allocated_size
+                }
+            }
+            if (best_child == kInvalidId) break;
+            const DiskNode& cn = tree_.node(best_child);
+            if (!cn.is_dir()) {
+                return tree_.ext_color_index(cn.ext_id);
+            }
+            cur = best_child;
+        }
+        // Fallback: deterministic vivid hue from directory name so even folders of extensionless files look distinct
+        const std::string_view nm = tree_.name(dir_id);
+        if (nm.empty()) return DiskTree::kNoExtColorIdx;
+        return DiskTree::classify_ext_color(nm);
+    }
+
     [[nodiscard]] bool has_layoutable_children(u32 dir_id) const noexcept {
         const auto children = tree_.children_of(dir_id);
         for (u32 cid : children) {
@@ -245,7 +272,7 @@ private:
         const bool can_subdivide = item.is_dir && !item.is_grouped &&
                                    (depth + 1 < max_d) &&
                                    (iarea >= opts_.min_rect_area) &&
-                                   (iw >= 6.0f) && (ih >= 6.0f) &&
+                                   (iw >= 4.0f) && (ih >= 4.0f) &&
                                    (static_cast<int>(out_.size()) + 1 < opts_.max_rects) &&
                                    has_layoutable_children(item.node_id);
 
@@ -266,7 +293,7 @@ private:
             float sy0 = iy0;
             float sx1 = ix1;
             float sy1 = iy1;
-            if (iw >= 12.0f && ih >= 12.0f) {
+            if (depth < 3 && iw >= 20.0f && ih >= 20.0f) {
                 sx0 += 1.0f;
                 sy0 += 1.0f;
                 sx1 -= 1.0f;
