@@ -23,6 +23,9 @@ bool recycle_files(HWND hwnd, const std::vector<std::wstring>& paths);
 // Permanently deletes files/folders without Recycle Bin (caller already confirmed with user).
 bool permanent_delete_files(HWND hwnd, const std::vector<std::wstring>& paths);
 
+// Empties the Recycle Bin on the given drive letter (e.g. L'C'), without extra OS confirmation prompt.
+bool empty_recycle_bin(HWND hwnd, wchar_t drive_letter);
+
 // Returns true if path still exists on disk (handles extended-length \\?\ paths > 240 chars).
 bool path_exists_on_disk(const std::wstring& full_path) noexcept;
 

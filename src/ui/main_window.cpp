@@ -1212,12 +1212,19 @@ void MainWindow::open_disk_analyzer() {
         disk_analyzer_->bring_to_front();
         return;
     }
+    if (disk_analyzer_ && disk_analyzer_->is_in_modal()) {
+        return;
+    }
     disk_analyzer_.reset();
     disk_analyzer_ = std::make_unique<DiskAnalyzerWindow>(
         hinst_,
         theme_.dark,
         [this](const std::string& dir) { search_folder_in_main(dir); },
-        [this]() { relaunch_as_admin(); },
+        [this]() {
+            if (hwnd_ && IsWindow(hwnd_)) {
+                PostMessageW(hwnd_, WM_RELAUNCH_ADMIN, 0, 0);
+            }
+        },
         [this]() {
             if (hwnd_ && IsWindow(hwnd_)) {
                 PostMessageW(hwnd_, WM_DISK_ANALYZER_CLOSED, 0, 0);
@@ -1258,7 +1265,6 @@ void MainWindow::search_folder_in_main(const std::string& dir_utf8) {
     SetFocus(edit_search_);
     const WPARAM end_pos = static_cast<WPARAM>(wq.size());
     SendMessageW(edit_search_, EM_SETSEL, end_pos, static_cast<LPARAM>(end_pos));
-    schedule_query(true);
 }
 
 void MainWindow::toggle_visibility() {
@@ -1631,9 +1637,13 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_DISK_ANALYZER_CLOSED:
-            if (self->disk_analyzer_ && !self->disk_analyzer_->is_open()) {
+            if (self->disk_analyzer_ && !self->disk_analyzer_->is_open() && !self->disk_analyzer_->is_in_modal()) {
                 self->disk_analyzer_.reset();
             }
+            return 0;
+
+        case WM_RELAUNCH_ADMIN:
+            self->relaunch_as_admin();
             return 0;
 
         case WM_TIMER:
@@ -1686,7 +1696,9 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UnregisterHotKey(hwnd, kHotkeyIdToggle);
             if (self->disk_analyzer_) {
                 self->disk_analyzer_->close_and_destroy();
-                self->disk_analyzer_.reset();
+                if (!self->disk_analyzer_->is_in_modal()) {
+                    self->disk_analyzer_.reset();
+                }
             }
             self->save_database_now();
             self->remove_tray_icon();

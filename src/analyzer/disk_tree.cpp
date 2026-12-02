@@ -331,8 +331,13 @@ std::unique_ptr<DiskTree> DiskTree::build(RawScanResult&& scan, VolumeSpaceInfo 
         const u32 u = order[q];
         const u32 fc = tree->nodes_[u].first_child;
         const u32 cc = tree->nodes_[u].child_count;
+        const bool parent_sys_meta = tree->nodes_[u].is_system_meta();
         for (u32 k = 0; k < cc; ++k) {
-            order.push_back(tree->children_[fc + k]);
+            const u32 cid = tree->children_[fc + k];
+            if (parent_sys_meta) {
+                tree->nodes_[cid].flags |= kDiskNodeSystemMeta;
+            }
+            order.push_back(cid);
         }
     }
     for (size_t idx = order.size(); idx-- > 1; ) {
@@ -676,7 +681,7 @@ u8 DiskTree::classify_ext_color(std::string_view ext_lower) noexcept {
     }
 
     // 0: Video
-    if (in_list(ext, { "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts", "m2ts", "vob", "3gp", "rmvb" })) {
+    if (in_list(ext, { "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "m2ts", "vob", "3gp", "rmvb" })) {
         return 0u;
     }
     // 1: Archive & Disk Images

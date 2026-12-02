@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <unordered_map>
 
 namespace hs {
@@ -266,17 +267,42 @@ bool try_advance_throttle(std::atomic<i64>& last_ms, i64 min_interval_ms) noexce
     return false;
 }
 
+[[nodiscard]] bool is_drive_recycle_bin_root(std::wstring_view wpath, wchar_t& out_drive) noexcept {
+    if (wpath.size() == 16 && (wpath[15] == L'\\' || wpath[15] == L'/')) {
+        wpath.remove_suffix(1);
+    }
+    if (wpath.size() != 15) return false;
+    const wchar_t drv = wpath[0];
+    const bool alpha = (drv >= L'A' && drv <= L'Z') || (drv >= L'a' && drv <= L'z');
+    if (!alpha || wpath[1] != L':' || (wpath[2] != L'\\' && wpath[2] != L'/')) {
+        return false;
+    }
+    if (_wcsnicmp(wpath.data() + 3, L"$Recycle.Bin", 12) != 0) {
+        return false;
+    }
+    out_drive = drv;
+    return true;
+}
+
 } // namespace
 
 struct DiskAnalyzerWindow::ModalScope {
     DiskAnalyzerWindow& win;
     explicit ModalScope(DiskAnalyzerWindow& w) noexcept : win(w) { ++win.modal_depth_; }
     ~ModalScope() {
-        if (--win.modal_depth_ == 0 && win.has_deferred_scan_done_) {
-            const u64 g = win.deferred_scan_done_gen_;
-            win.has_deferred_scan_done_ = false;
-            if (!win.closing_.load(std::memory_order_relaxed) && win.hwnd_ && IsWindow(win.hwnd_)) {
-                PostMessageW(win.hwnd_, WM_DA_SCAN_DONE, 0, static_cast<LPARAM>(g));
+        if (--win.modal_depth_ == 0) {
+            if (win.closing_.load(std::memory_order_relaxed)) {
+                win.has_deferred_scan_done_ = false;
+                if (!win.in_destructor_ && win.on_closed_) {
+                    auto cb = win.on_closed_;
+                    cb();
+                }
+            } else if (win.has_deferred_scan_done_) {
+                const u64 g = win.deferred_scan_done_gen_;
+                win.has_deferred_scan_done_ = false;
+                if (win.hwnd_ && IsWindow(win.hwnd_)) {
+                    PostMessageW(win.hwnd_, WM_DA_SCAN_DONE, 0, static_cast<LPARAM>(g));
+                }
             }
         }
     }
@@ -2200,7 +2226,7 @@ void DiskAnalyzerWindow::refresh_views_after_tree_mutation() {
 
     // Clear stale selection indices across mutated ListViews
     suppress_tree_sync_ = true;
-    for (HWND lv : { lv_tree_, lv_files_, lv_cleanup_, lv_dups_ }) {
+    for (HWND lv : { lv_tree_, lv_files_, lv_cleanup_, lv_dups_, lv_ext_ }) {
         if (lv) ListView_SetItemState(lv, -1, 0, LVIS_SELECTED);
     }
     suppress_tree_sync_ = false;
@@ -2466,7 +2492,7 @@ LRESULT DiskAnalyzerWindow::on_tree_customdraw(NMLVCUSTOMDRAW* cd) {
                     if (vr.node_id == tree_->root_id() && disp_scratch_.size() == 2 && disp_scratch_[1] == L':') {
                         disp_scratch_.push_back(L'\\');
                     }
-                    HFONT use_font = dn.is_hardlink() ? font_ui_italic_
+                    HFONT use_font = (dn.is_hardlink() && font_ui_italic_) ? font_ui_italic_
                                    : (vr.node_id == tree_->root_id() ? theme_.font_ui_bold : theme_.font_ui);
                     HGDIOBJ old_font = SelectObject(hdc, use_font);
                     SetBkMode(hdc, TRANSPARENT);
@@ -2536,10 +2562,7 @@ LRESULT DiskAnalyzerWindow::on_tree_customdraw(NMLVCUSTOMDRAW* cd) {
                 return CDRF_SKIPDEFAULT;
             }
 
-            if (dn.is_hardlink() && font_ui_italic_) {
-                SelectObject(hdc, font_ui_italic_);
-                return CDRF_NEWFONT;
-            }
+            SelectObject(hdc, (dn.is_hardlink() && font_ui_italic_) ? font_ui_italic_ : theme_.font_ui);
             return CDRF_NEWFONT;
         }
     }
@@ -2632,7 +2655,20 @@ void DiskAnalyzerWindow::on_tree_keydown(const NMLVKEYDOWN* kd) {
             open_nodes_folders(ids);
         } else if (ids.size() == 1 && tree_->is_alive(ids[0]) && tree_->node(ids[0]).is_dir() &&
                    has_alive_children(ids[0])) {
-            toggle_tree_expand(row);
+            int sel_row = ListView_GetNextItem(lv_tree_, -1, LVNI_SELECTED);
+            if (sel_row < 0 || static_cast<size_t>(sel_row) >= tree_rows_.size() ||
+                tree_rows_[static_cast<size_t>(sel_row)].node_id != ids[0]) {
+                sel_row = -1;
+                for (size_t i = 0; i < tree_rows_.size(); ++i) {
+                    if (tree_rows_[i].node_id == ids[0]) {
+                        sel_row = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            if (sel_row >= 0) {
+                toggle_tree_expand(sel_row);
+            }
         } else {
             open_nodes(ids);
         }
@@ -3765,16 +3801,44 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
         }
     }
 
-    // 4. Execute Shell deletion
-    std::vector<std::wstring> wpaths;
-    wpaths.reserve(candidates.size());
+    // 4. Execute Shell deletion (drive $Recycle.Bin roots use SHEmptyRecycleBinW)
+    std::vector<DeleteCandidate> normal_candidates;
+    std::vector<std::wstring>    normal_wpaths;
+    struct RecycleCandidate {
+        u32     node_id;
+        wchar_t drive_letter;
+    };
+    std::vector<RecycleCandidate> recycle_candidates;
+
+    normal_candidates.reserve(candidates.size());
+    normal_wpaths.reserve(candidates.size());
     for (const auto& c : candidates) {
-        wpaths.push_back(c.wpath);
+        wchar_t drv = L'\0';
+        if (is_drive_recycle_bin_root(c.wpath, drv)) {
+            recycle_candidates.push_back(RecycleCandidate{ c.node_id, drv });
+        } else {
+            normal_wpaths.push_back(c.wpath);
+            normal_candidates.push_back(c);
+        }
     }
 
-    const bool op_ok = permanent
-        ? shell::permanent_delete_files(hwnd_, wpaths)
-        : shell::recycle_files(hwnd_, wpaths);
+    bool normal_op_ok = false;
+    if (!normal_wpaths.empty()) {
+        normal_op_ok = permanent
+            ? shell::permanent_delete_files(hwnd_, normal_wpaths)
+            : shell::recycle_files(hwnd_, normal_wpaths);
+    }
+
+    bool empty_ok = false;
+    if (!recycle_candidates.empty() && !closing_.load(std::memory_order_relaxed) && hwnd_) {
+        for (const auto& rc : recycle_candidates) {
+            if (shell::empty_recycle_bin(hwnd_, rc.drive_letter)) {
+                empty_ok = true;
+            }
+        }
+    }
+
+    const bool op_ok = normal_op_ok || empty_ok;
 
     if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
         return;
@@ -3784,7 +3848,7 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
     u64 total_freed = 0;
     u32 deleted_count = 0;
     u32 failed_count = 0;
-    for (const auto& c : candidates) {
+    for (const auto& c : normal_candidates) {
         if (!shell::path_exists_on_disk(c.wpath)) {
             const DeletionDelta d = tree_->mark_deleted(c.node_id);
             total_freed += d.allocated_freed;
@@ -3792,6 +3856,46 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
         } else {
             ++failed_count;
         }
+    }
+
+    for (const auto& rc : recycle_candidates) {
+        if (rc.node_id >= tree_->node_count() || !tree_->is_alive(rc.node_id)) continue;
+        std::vector<u32> stack;
+        for (u32 cid : tree_->children_of(rc.node_id)) {
+            if (cid < tree_->node_count() && tree_->is_alive(cid)) {
+                stack.push_back(cid);
+            }
+        }
+        u32 rb_deleted = 0;
+        u32 rb_failed = 0;
+        while (!stack.empty()) {
+            const u32 cid = stack.back();
+            stack.pop_back();
+            if (cid >= tree_->node_count() || !tree_->is_alive(cid)) continue;
+
+            const std::wstring child_wpath = utf8_to_utf16(tree_->get_full_path_str(cid));
+            if (!shell::path_exists_on_disk(child_wpath)) {
+                const DeletionDelta d = tree_->mark_deleted(cid);
+                total_freed += d.allocated_freed;
+                if (d.files_removed > 0 || d.folders_removed > 0) {
+                    ++rb_deleted;
+                }
+            } else if (tree_->node(cid).is_dir()) {
+                for (u32 grand_cid : tree_->children_of(cid)) {
+                    if (grand_cid < tree_->node_count() && tree_->is_alive(grand_cid)) {
+                        stack.push_back(grand_cid);
+                    }
+                }
+            } else {
+                const std::string_view nm = tree_->name(cid);
+                const bool is_desktop_ini = (nm.size() == 11 && _strnicmp(nm.data(), "desktop.ini", 11) == 0);
+                if (!is_desktop_ini) {
+                    ++rb_failed;
+                }
+            }
+        }
+        deleted_count += rb_deleted;
+        failed_count += rb_failed;
     }
 
     // 6. Refresh all views immediately without rescanning disk
@@ -3807,6 +3911,8 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
         set_status_message(L"已取消删除操作");
     } else if (failed_count > 0) {
         set_status_message(std::to_wstring(failed_count) + L" 项被占用或无权限，未能删除");
+    } else if (!recycle_candidates.empty()) {
+        set_status_message(L"回收站已清空");
     }
 }
 
@@ -3823,7 +3929,7 @@ void DiskAnalyzerWindow::export_csv() {
     ofn.lpstrFilter = L"CSV 文件 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     ofn.lpstrDefExt = L"csv";
     if (!GetSaveFileNameW(&ofn)) return;
 
@@ -3934,6 +4040,7 @@ bool DiskAnalyzerWindow::handle_accelerator(const MSG& msg) {
         }
         if (dup_running_.load()) {
             dup_cancel_.store(true);
+            if (lbl_dup_status_) SetWindowTextW(lbl_dup_status_, L"正在停止查重...");
             return true;
         }
         if (active_ext_filter_ != TreemapControl::kNoExtHighlight) {
@@ -4231,7 +4338,7 @@ LRESULT CALLBACK DiskAnalyzerWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LP
             self->treemap_.destroy();
             self->hwnd_ = nullptr;
             auto cb = self->on_closed_;
-            if (!self->in_destructor_ && cb) {
+            if (!self->in_destructor_ && self->modal_depth_ == 0 && cb) {
                 cb();
             }
             return 0;

@@ -43,6 +43,7 @@ private:
     static constexpr UINT WM_UPDATE_AVAILABLE     = WM_APP + 6;
     static constexpr UINT WM_TRAY_ICON            = WM_APP + 7;
     static constexpr UINT WM_DISK_ANALYZER_CLOSED = WM_APP + 8;
+    static constexpr UINT WM_RELAUNCH_ADMIN       = WM_APP + 9;
 
     static constexpr int      kHotkeyIdToggle      = 1;
     static constexpr UINT_PTR kTimerSelectionSync  = 101;

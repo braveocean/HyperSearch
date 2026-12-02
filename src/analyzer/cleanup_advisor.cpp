@@ -2,7 +2,6 @@
 #include "core/utf8.h"
 
 #include <algorithm>
-#include <cstring>
 
 namespace hs {
 
@@ -246,6 +245,14 @@ DeletionSafety assess_deletion_safety(std::string_view full_path, u8 node_flags)
     }
 
     const std::string_view rel(norm.data() + rel_off, norm.size() - rel_off);
+
+    if (rel == "$recycle.bin") {
+        return DeletionSafety::Caution;
+    }
+
+    if (matches_exact_or_under(rel, "$extend")) {
+        return DeletionSafety::ReadOnlyBlocked;
+    }
 
     if ((node_flags & kDiskNodeSystemMeta) != 0) {
         if (!rel.starts_with("$recycle.bin\\")) {

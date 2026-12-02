@@ -364,6 +364,15 @@ bool permanent_delete_files(HWND hwnd, const std::vector<std::wstring>& paths) {
     return run_sh_delete(hwnd, paths, FOF_NOCONFIRMATION);
 }
 
+bool empty_recycle_bin(HWND hwnd, wchar_t drive_letter) {
+    const bool valid_drive = (drive_letter >= L'A' && drive_letter <= L'Z') ||
+                             (drive_letter >= L'a' && drive_letter <= L'z');
+    if (!valid_drive) return false;
+    wchar_t root[4] = { drive_letter, L':', L'\\', L'\0' };
+    const HRESULT hr = SHEmptyRecycleBinW(hwnd, root, SHERB_NOCONFIRMATION | SHERB_NOSOUND);
+    return SUCCEEDED(hr) || hr == E_UNEXPECTED;
+}
+
 bool path_exists_on_disk(const std::wstring& full_path) noexcept {
     if (full_path.empty()) return false;
 

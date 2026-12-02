@@ -73,6 +73,9 @@ void TreemapControl::set_theme(const ThemePalette* theme) {
 }
 
 void TreemapControl::set_data(const DiskTree* tree, u32 drill_root_id) {
+    if (tree != tree_) {
+        selected_node_ = kInvalidId;
+    }
     tree_ = tree;
     drill_root_ = drill_root_id;
     hovered_rect_idx_ = -1;
@@ -385,7 +388,18 @@ void TreemapControl::paint(HDC hdc) {
     const bool dark = theme_ ? theme_->dark : true;
 
     HDC out_dc = CreateCompatibleDC(hdc);
-    HBITMAP out_bmp = CreateCompatibleBitmap(hdc, cw, ch);
+    HBITMAP out_bmp = out_dc ? CreateCompatibleBitmap(hdc, cw, ch) : nullptr;
+    if (!out_dc || !out_bmp) {
+        if (out_bmp) DeleteObject(out_bmp);
+        if (out_dc) DeleteDC(out_dc);
+        HBRUSH br_fill = (theme_ && theme_->br_bg) ? theme_->br_bg
+                       : CreateSolidBrush(dark ? RGB(28, 28, 28) : RGB(255, 255, 255));
+        FillRect(hdc, &client, br_fill);
+        if (!theme_ || !theme_->br_bg) {
+            DeleteObject(br_fill);
+        }
+        return;
+    }
     HGDIOBJ old_out = SelectObject(out_dc, out_bmp);
 
     if (dib_ && dib_w_ == cw && dib_h_ == ch) {
@@ -509,8 +523,10 @@ void TreemapControl::paint(HDC hdc) {
                     const bool cursor_left = (cur_pt.x < cw / 2);
                     const bool cursor_top = (cur_pt.y < ch / 2);
 
-                    const int tx = cursor_left ? (cw - margin - tip_w) : margin;
-                    const int ty = cursor_top ? (ch - margin - tip_h) : margin;
+                    const int tx = std::clamp(cursor_left ? (cw - margin - tip_w) : margin,
+                                              2, std::max(2, cw - tip_w - 2));
+                    const int ty = std::clamp(cursor_top ? (ch - margin - tip_h) : margin,
+                                              2, std::max(2, ch - tip_h - 2));
 
                     HBRUSH tip_bg = CreateSolidBrush(RGB(22, 24, 28));
                     HPEN tip_border = CreatePen(PS_SOLID, 1, RGB(88, 94, 106));
@@ -572,6 +588,9 @@ LRESULT CALLBACK TreemapControl::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         self->hwnd_ = nullptr;
+        self->tracking_mouse_ = false;
+        self->hovered_rect_idx_ = -1;
+        self->hover_quad_ = -1;
         return 0;
 
     case WM_ERASEBKGND:

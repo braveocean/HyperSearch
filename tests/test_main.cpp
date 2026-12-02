@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -1515,12 +1516,22 @@ void test_cleanup_advisor_and_safety() {
               "Desktop root is Caution");
     HS_EXPECT(hs::assess_deletion_safety("C:\\$Recycle.Bin",
                                          hs::kDiskNodeDir | hs::kDiskNodeAlive | hs::kDiskNodeSystemMeta) ==
-                  hs::DeletionSafety::ReadOnlyBlocked,
-              "Root $Recycle.Bin with SystemMeta is ReadOnlyBlocked directly");
+                  hs::DeletionSafety::Caution,
+              "Root $Recycle.Bin with SystemMeta is Caution");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$Recycle.Bin",
+                                         hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Caution,
+              "Root $Recycle.Bin without SystemMeta is Caution");
     HS_EXPECT(hs::assess_deletion_safety("C:\\$Recycle.Bin\\S-1-5-21\\old.tmp",
                                          hs::kDiskNodeAlive | hs::kDiskNodeSystemMeta) ==
                   hs::DeletionSafety::Safe,
               "Item inside $Recycle.Bin is not ReadOnlyBlocked");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$Extend", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "C:\\$Extend is ReadOnlyBlocked even without SystemMeta flag");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$Extend\\$UsnJrnl", hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "C:\\$Extend\\$UsnJrnl is ReadOnlyBlocked even without SystemMeta flag");
 
     HS_EXPECT(hs::deletion_safety_label(hs::DeletionSafety::Safe) == "可安全清理" &&
                   hs::deletion_safety_label(hs::DeletionSafety::Caution) == "请谨慎核实" &&
@@ -1698,13 +1709,19 @@ void test_cleanup_advisor_and_safety() {
             const auto rep2 = hs::CleanupAdvisor::analyze(*tree2);
             HS_EXPECT(rep2.items.size() == 5, "Extra CleanupReport has 5 items ($Extend skipped, hardlink skipped)");
             bool found_recycle_caution = false;
+            bool recycle_assess_caution = false;
             for (const auto& it : rep2.items) {
                 if (tree2->name(it.node_id) == "$Recycle.Bin") {
                     found_recycle_caution = (it.category == hs::CleanupCategory::SystemTemp &&
                                              it.safety == hs::DeletionSafety::Caution);
+                    recycle_assess_caution = (hs::assess_deletion_safety(
+                        tree2->get_full_path_str(it.node_id),
+                        tree2->node(it.node_id).flags) == hs::DeletionSafety::Caution);
                 }
             }
             HS_EXPECT(found_recycle_caution, "$Recycle.Bin emitted as SystemTemp with Caution safety");
+            HS_EXPECT(recycle_assess_caution,
+                      "$Recycle.Bin emitted by CleanupAdvisor has assess_deletion_safety == Caution");
         }
     }
 }
@@ -2161,6 +2178,130 @@ void test_treemap_layout_invariants() {
     }
 }
 
+void test_extend_system_meta_propagation_and_recycle_bin() {
+    std::printf("Running test_extend_system_meta_propagation_and_recycle_bin...\n");
+
+    constexpr hs::u64 kMB = 1024ULL * 1024ULL;
+    hs::RawScanResult scan;
+    scan.volume.volume_id = 0;
+    scan.volume.drive_letter = L'C';
+    scan.volume.root_path = "C:";
+    scan.volume.fs_name = "NTFS";
+    scan.volume.is_ntfs = true;
+    scan.root_frn = 5;
+    scan.success = true;
+
+    auto push_rec = [&](hs::u64 frn, hs::u64 parent_frn, std::string_view nm,
+                        bool is_dir, hs::u64 bytes, hs::u8 flags = 0) {
+        hs::RawRecord r{};
+        r.frn = frn;
+        r.parent_frn = parent_frn;
+        r.file_size = bytes;
+        r.allocated_size = bytes;
+        r.name_off = scan.names.append(nm);
+        r.name_len = static_cast<hs::u16>(nm.size());
+        r.is_dir = is_dir ? 1 : 0;
+        r.flags = flags;
+        r.attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+        scan.records.push_back(r);
+    };
+
+    push_rec(5, 5, "C:", true, 0);
+    // ONLY $Extend has kRawFlagSystemMeta; $UsnJrnl & nested $RmMetadata/$TxfLog have flags = 0
+    push_rec(11, 5, "$Extend", true, 0, hs::kRawFlagSystemMeta);
+    push_rec(12, 11, "$UsnJrnl", false, 32ULL * kMB, 0);
+    push_rec(13, 11, "$RmMetadata", true, 0, 0);
+    push_rec(14, 13, "$TxfLog", false, 16ULL * kMB, 0);
+
+    // $Recycle.Bin without kRawFlagSystemMeta (matching Raw $MFT and DirScanner behavior)
+    push_rec(20, 5, "$Recycle.Bin", true, 0, 0);
+    push_rec(21, 20, "S-1-5-21-1000", true, 0, 0);
+    push_rec(22, 21, "$R1234.bin", false, 40ULL * kMB, 0);
+    push_rec(23, 21, "$I1234.bin", false, 4096ULL, 0);
+
+    // Normal user file
+    push_rec(30, 5, "user_data.bin", false, 32ULL * kMB, 0);
+
+    auto tree = hs::DiskTree::build(std::move(scan), hs::VolumeSpaceInfo{});
+    HS_EXPECT(tree != nullptr, "$Extend + $Recycle.Bin synthetic DiskTree built");
+    if (!tree) return;
+
+    hs::u32 extend_id = hs::kInvalidId;
+    hs::u32 usn_id = hs::kInvalidId;
+    hs::u32 rm_id = hs::kInvalidId;
+    hs::u32 txf_id = hs::kInvalidId;
+    hs::u32 recycle_id = hs::kInvalidId;
+    hs::u32 rfile_id = hs::kInvalidId;
+    hs::u32 ifile_id = hs::kInvalidId;
+
+    for (hs::u32 i = 0; i < tree->node_count(); ++i) {
+        const std::string_view nm = tree->name(i);
+        if (nm == "$Extend") extend_id = i;
+        else if (nm == "$UsnJrnl") usn_id = i;
+        else if (nm == "$RmMetadata") rm_id = i;
+        else if (nm == "$TxfLog") txf_id = i;
+        else if (nm == "$Recycle.Bin") recycle_id = i;
+        else if (nm == "$R1234.bin") rfile_id = i;
+        else if (nm == "$I1234.bin") ifile_id = i;
+    }
+
+    HS_EXPECT(extend_id != hs::kInvalidId && usn_id != hs::kInvalidId &&
+                  rm_id != hs::kInvalidId && txf_id != hs::kInvalidId,
+              "Found all $Extend subtree nodes");
+
+    if (usn_id != hs::kInvalidId && txf_id != hs::kInvalidId) {
+        HS_EXPECT(tree->node(usn_id).is_system_meta(),
+                  "$UsnJrnl inherits kDiskNodeSystemMeta from parent $Extend");
+        HS_EXPECT(tree->node(rm_id).is_system_meta() && tree->node(txf_id).is_system_meta(),
+                  "Multi-level $Extend descendants inherit kDiskNodeSystemMeta");
+
+        HS_EXPECT(hs::assess_deletion_safety("C:\\$Extend\\$UsnJrnl", tree->node(usn_id).flags) ==
+                      hs::DeletionSafety::ReadOnlyBlocked,
+                  "assess_deletion_safety returns ReadOnlyBlocked for C:\\$Extend\\$UsnJrnl");
+
+        const hs::DeletionDelta blocked_delta = tree->mark_deleted(usn_id);
+        HS_EXPECT(blocked_delta.allocated_freed == 0 && blocked_delta.files_removed == 0 &&
+                      tree->is_alive(usn_id),
+                  "DiskTree::mark_deleted refuses $UsnJrnl with inherited kDiskNodeSystemMeta");
+
+        const auto dup_cands = hs::DuplicateFinder::collect_candidates(*tree, 1024ULL);
+        bool any_extend_cand = false;
+        for (const auto& c : dup_cands) {
+            if (c.node_id == usn_id || c.node_id == txf_id) {
+                any_extend_cand = true;
+            }
+        }
+        HS_EXPECT(!any_extend_cand,
+                  "DuplicateFinder::collect_candidates excludes inherited $Extend metadata files");
+    }
+
+    HS_EXPECT(recycle_id != hs::kInvalidId && rfile_id != hs::kInvalidId && ifile_id != hs::kInvalidId,
+              "Found all $Recycle.Bin nodes");
+    if (recycle_id != hs::kInvalidId) {
+        HS_EXPECT(!tree->node(recycle_id).is_system_meta(),
+                  "$Recycle.Bin without kRawFlagSystemMeta is not marked system_meta");
+        HS_EXPECT(hs::assess_deletion_safety(tree->get_full_path_str(recycle_id),
+                                             tree->node(recycle_id).flags) == hs::DeletionSafety::Caution,
+                  "$Recycle.Bin has DeletionSafety::Caution");
+
+        const hs::CleanupReport rep = hs::CleanupAdvisor::analyze(*tree);
+        bool emitted_caution = false;
+        for (const auto& item : rep.items) {
+            if (item.node_id == recycle_id) {
+                emitted_caution = (item.category == hs::CleanupCategory::SystemTemp &&
+                                   item.safety == hs::DeletionSafety::Caution);
+            }
+        }
+        HS_EXPECT(emitted_caution, "CleanupAdvisor::analyze emits non-system-meta $Recycle.Bin as Caution");
+
+        const hs::DeletionDelta d1 = tree->mark_deleted(rfile_id);
+        const hs::DeletionDelta d2 = tree->mark_deleted(ifile_id);
+        HS_EXPECT(d1.allocated_freed == 40ULL * kMB && d2.allocated_freed == 4096ULL &&
+                      tree->node(recycle_id).allocated_size == 0ULL,
+                  "Deducting emptied $R/$I files inside $Recycle.Bin reduces $Recycle.Bin size to 0");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2178,6 +2319,7 @@ int main() {
     test_cleanup_advisor_and_safety();
     test_duplicate_finder_three_stage();
     test_treemap_layout_invariants();
+    test_extend_system_meta_propagation_and_recycle_bin();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);

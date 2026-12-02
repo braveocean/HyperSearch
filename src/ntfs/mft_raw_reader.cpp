@@ -99,13 +99,14 @@ bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
     while (offset + 8 <= used_limit) {
         const auto* attr = reinterpret_cast<const MftAttrHeader*>(record_buf + offset);
         if (attr->type == kAttrEnd) break;
-        if (attr->length < 16 || offset + attr->length > record_size) break;
+        if (attr->length < 16 || attr->length > record_size - offset) break;
 
         if (attr->type == kAttrStandardInfo && attr->non_resident == 0) {
             if (attr->length >= 24 && offset + 24 <= record_size) {
                 const u32 val_off = offset + attr->resident.value_offset;
                 if (attr->resident.value_length >= sizeof(MftStandardInfo) &&
-                    val_off + sizeof(MftStandardInfo) <= record_size) {
+                    val_off <= record_size &&
+                    sizeof(MftStandardInfo) <= record_size - val_off) {
                     const auto* si = reinterpret_cast<const MftStandardInfo*>(record_buf + val_off);
                     out.has_si = true;
                     out.date_created  = si->creation_time;
@@ -117,7 +118,8 @@ bool parse_mft_record(u8* record_buf, u32 record_size, u32 bytes_per_sector,
             if (attr->length >= 24 && offset + 24 <= record_size) {
                 const u32 val_off = offset + attr->resident.value_offset;
                 if (attr->resident.value_length >= offsetof(MftFileNameAttr, name) &&
-                    val_off + attr->resident.value_length <= record_size) {
+                    val_off <= record_size &&
+                    attr->resident.value_length <= record_size - val_off) {
                     const auto* fn = reinterpret_cast<const MftFileNameAttr*>(record_buf + val_off);
                     const u32 name_bytes = static_cast<u32>(fn->name_length) * sizeof(wchar_t);
                     if (offsetof(MftFileNameAttr, name) + name_bytes <= attr->resident.value_length) {
@@ -226,7 +228,7 @@ bool extract_mft_extents(HANDLE h, const NTFS_VOLUME_DATA_BUFFER& vdata,
     while (off + 16 <= lim) {
         const auto* attr = reinterpret_cast<const MftAttrHeader*>(rec0.data() + off);
         if (attr->type == kAttrEnd) break;
-        if (attr->length < 16 || off + attr->length > rec_sz) break;
+        if (attr->length < 16 || attr->length > rec_sz - off) break;
 
         if (attr->type == kAttrData && attr->name_length == 0 && attr->non_resident == 1) {
             const u32 run_off = off + attr->non_res.data_runs_offset;
@@ -235,7 +237,9 @@ bool extract_mft_extents(HANDLE h, const NTFS_VOLUME_DATA_BUFFER& vdata,
             }
         } else if (attr->type == kAttrAttributeList && attr->non_resident == 0) {
             const u32 al_start = off + attr->resident.value_offset;
-            const u32 al_end   = std::min(rec_sz, al_start + attr->resident.value_length);
+            const u32 al_end   = (al_start < rec_sz)
+                ? (al_start + std::min(attr->resident.value_length, rec_sz - al_start))
+                : al_start;
             u32 p = al_start;
             while (p + sizeof(MftAttrListEntry) <= al_end) {
                 const auto* e = reinterpret_cast<const MftAttrListEntry*>(rec0.data() + p);
@@ -280,7 +284,7 @@ bool extract_mft_extents(HANDLE h, const NTFS_VOLUME_DATA_BUFFER& vdata,
         while (eo + 16 <= elim) {
             const auto* ea = reinterpret_cast<const MftAttrHeader*>(buf.data() + eo);
             if (ea->type == kAttrEnd) break;
-            if (ea->length < 16 || eo + ea->length > rec_sz) break;
+            if (ea->length < 16 || ea->length > rec_sz - eo) break;
             if (ea->type == kAttrData && ea->name_length == 0 && ea->non_resident == 1) {
                 const u32 ro = eo + ea->non_res.data_runs_offset;
                 if (ro < eo + ea->length) {
@@ -543,7 +547,9 @@ RawScanResult MftRawReader::scan_volume(
                     if (opts.track_allocated && parsed.is_compressed_or_sparse) {
                         rr.flags |= kRawFlagCompressed;
                     }
-                    if (opts.include_system_meta && ((rec_idx < 16 && rec_idx != 5) || is_root_meta)) {
+                    if (opts.include_system_meta &&
+                        ((rec_idx < 16 && rec_idx != 5) ||
+                         (is_root_meta && _stricmp(nl.name_utf8.c_str(), "$Recycle.Bin") != 0))) {
                         rr.flags |= kRawFlagSystemMeta;
                     }
                     rr.name_off      = result.names.append(nl.name_utf8);
@@ -607,7 +613,9 @@ RawScanResult MftRawReader::scan_volume(
                 if (opts.track_allocated && patch.is_compressed) {
                     rr.flags |= kRawFlagCompressed;
                 }
-                if (opts.include_system_meta && ((base_frn < 16 && base_frn != 5) || is_root_meta)) {
+                if (opts.include_system_meta &&
+                    ((base_frn < 16 && base_frn != 5) ||
+                     (is_root_meta && _stricmp(nl.name_utf8.c_str(), "$Recycle.Bin") != 0))) {
                     rr.flags |= kRawFlagSystemMeta;
                 }
                 rr.name_off      = result.names.append(nl.name_utf8);

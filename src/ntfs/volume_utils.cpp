@@ -17,7 +17,7 @@ VolumeSpaceInfo query_volume_space(std::string_view root_path, bool is_whole_vol
     }
     if (wpath.rfind(L"\\\\?\\UNC\\", 0) == 0) {
         wpath = L"\\\\" + wpath.substr(8);
-    } else if (wpath.rfind(L"\\\\?\\", 0) == 0) {
+    } else if (wpath.rfind(L"\\\\?\\", 0) == 0 && wpath.rfind(L"\\\\?\\Volume{", 0) != 0) {
         wpath = wpath.substr(4);
     }
     if (wpath.size() == 2 && wpath[1] == L':') {

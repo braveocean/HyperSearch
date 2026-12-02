@@ -40,6 +40,7 @@ public:
     void apply_theme(bool dark);
 
     [[nodiscard]] bool is_open() const noexcept { return hwnd_ != nullptr && IsWindow(hwnd_) != FALSE; }
+    [[nodiscard]] bool is_in_modal() const noexcept { return modal_depth_ > 0; }
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
 
     // Handles window-scoped keyboard shortcuts (called from MainWindow::run_message_loop)
