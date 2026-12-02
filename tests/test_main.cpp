@@ -2,6 +2,7 @@
 #include "analyzer/disk_scanner.h"
 #include "analyzer/disk_tree.h"
 #include "analyzer/duplicate_finder.h"
+#include "analyzer/treemap_layout.h"
 #include "core/block_arena.h"
 #include "core/compact_columns.h"
 #include "core/pinyin.h"
@@ -20,6 +21,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1920,6 +1922,245 @@ void test_duplicate_finder_three_stage() {
     }
 }
 
+void test_treemap_layout_invariants() {
+    std::printf("Running test_treemap_layout_invariants...\n");
+
+    auto make_base_scan = []() {
+        hs::RawScanResult scan;
+        scan.volume.volume_id = 0;
+        scan.volume.drive_letter = L'D';
+        scan.volume.root_path = "D:";
+        scan.volume.fs_name = "NTFS";
+        scan.volume.is_ntfs = true;
+        scan.root_frn = 5;
+        scan.success = true;
+        return scan;
+    };
+
+    auto push_rec = [](hs::RawScanResult& scan, hs::u64 frn, hs::u64 parent_frn,
+                       std::string_view nm, bool is_dir, hs::u64 logical, hs::u64 alloc) {
+        hs::RawRecord r{};
+        r.frn = frn;
+        r.parent_frn = parent_frn;
+        r.file_size = logical;
+        r.allocated_size = alloc;
+        r.name_off = scan.names.append(nm);
+        r.name_len = static_cast<hs::u16>(nm.size());
+        r.is_dir = is_dir ? 1 : 0;
+        r.attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+        scan.records.push_back(r);
+    };
+
+    auto verify_layout_invariants = [](const std::vector<hs::TreemapRect>& rects,
+                                       float w, float h, const char* label) {
+        bool all_finite_bounds = true;
+        for (const auto& r : rects) {
+            if (!std::isfinite(r.x0) || !std::isfinite(r.y0) ||
+                !std::isfinite(r.x1) || !std::isfinite(r.y1) ||
+                r.x0 < 0.0f || r.y0 < 0.0f ||
+                r.x0 >= r.x1 || r.y0 >= r.y1 ||
+                r.x1 > w || r.y1 > h) {
+                all_finite_bounds = false;
+                break;
+            }
+        }
+        HS_EXPECT(all_finite_bounds, label);
+
+        std::vector<size_t> leaves;
+        leaves.reserve(rects.size());
+        for (size_t i = 0; i < rects.size(); ++i) {
+            const bool is_leaf = (i + 1 == rects.size()) || (rects[i + 1].depth <= rects[i].depth);
+            if (is_leaf) {
+                leaves.push_back(i);
+            }
+        }
+
+        bool no_leaf_overlap = true;
+        for (size_t i = 0; i < leaves.size() && no_leaf_overlap; ++i) {
+            const auto& a = rects[leaves[i]];
+            for (size_t j = i + 1; j < leaves.size(); ++j) {
+                const auto& b = rects[leaves[j]];
+                const float ox = std::min(a.x1, b.x1) - std::max(a.x0, b.x0);
+                const float oy = std::min(a.y1, b.y1) - std::max(a.y0, b.y0);
+                if (ox > 1e-3f && oy > 1e-3f) {
+                    no_leaf_overlap = false;
+                    break;
+                }
+            }
+        }
+        HS_EXPECT(no_leaf_overlap, "No two treemap leaf rects overlap");
+
+        bool containers_enclose_descendants = true;
+        for (size_t i = 0; i < rects.size() && containers_enclose_descendants; ++i) {
+            const auto& parent = rects[i];
+            const bool is_leaf = (i + 1 == rects.size()) || (rects[i + 1].depth <= parent.depth);
+            if (is_leaf) continue;
+            for (size_t j = i + 1; j < rects.size() && rects[j].depth > parent.depth; ++j) {
+                const auto& child = rects[j];
+                if (child.x0 < parent.x0 - 1e-4f || child.y0 < parent.y0 - 1e-4f ||
+                    child.x1 > parent.x1 + 1e-4f || child.y1 > parent.y1 + 1e-4f) {
+                    containers_enclose_descendants = false;
+                    break;
+                }
+            }
+        }
+        HS_EXPECT(containers_enclose_descendants, "Treemap containers strictly enclose deeper descendants");
+    };
+
+    // 1. Normal multi-level DiskTree on 800 x 300
+    {
+        hs::RawScanResult scan = make_base_scan();
+        push_rec(scan, 5, 5, "D:", true, 0, 0);
+        push_rec(scan, 10, 5, "Videos", true, 0, 0);
+        push_rec(scan, 11, 5, "Archive", true, 0, 0);
+        push_rec(scan, 12, 11, "Nested", true, 0, 0);
+        push_rec(scan, 13, 5, "EmptyDir", true, 0, 0);
+        push_rec(scan, 100, 10, "huge.mkv", false, 50000000ULL, 50000000ULL);
+        push_rec(scan, 101, 10, "clip.mp4", false, 15000000ULL, 15000000ULL);
+        push_rec(scan, 102, 11, "backup.7z", false, 20000000ULL, 20000000ULL);
+        push_rec(scan, 103, 12, "small.txt", false, 5000000ULL, 5000000ULL);
+        push_rec(scan, 104, 5, "app.exe", false, 10000000ULL, 10000000ULL);
+
+        hs::VolumeSpaceInfo space{};
+        space.total_bytes = 200000000ULL;
+        space.used_bytes = 100000000ULL;
+        space.free_bytes = 100000000ULL;
+        auto tree = hs::DiskTree::build(std::move(scan), space);
+        HS_EXPECT(tree != nullptr, "Treemap normal DiskTree built");
+        if (tree) {
+            std::vector<hs::TreemapRect> rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects);
+            HS_EXPECT(!rects.empty(), "Normal multi-level treemap produces non-empty rects");
+            verify_layout_invariants(rects, 800.0f, 300.0f,
+                                     "All normal treemap rects finite and within 800x300");
+
+            hs::u32 huge_id = hs::kInvalidId;
+            hs::u32 small_id = hs::kInvalidId;
+            hs::u32 empty_dir_id = hs::kInvalidId;
+            for (hs::u32 id = 0; id < tree->node_count(); ++id) {
+                if (tree->name(id) == "huge.mkv") huge_id = id;
+                else if (tree->name(id) == "small.txt") small_id = id;
+                else if (tree->name(id) == "EmptyDir") empty_dir_id = id;
+            }
+            HS_EXPECT(huge_id != hs::kInvalidId && small_id != hs::kInvalidId && empty_dir_id != hs::kInvalidId,
+                      "Found test file and empty dir node IDs");
+
+            float huge_area = -1.0f;
+            float small_area = -1.0f;
+            for (const auto& r : rects) {
+                if (!r.is_grouped && r.node_id == huge_id) {
+                    huge_area = (r.x1 - r.x0) * (r.y1 - r.y0);
+                } else if (!r.is_grouped && r.node_id == small_id) {
+                    small_area = (r.x1 - r.x0) * (r.y1 - r.y0);
+                }
+            }
+            HS_EXPECT(huge_area > 0.0f && small_area > 0.0f && huge_area > small_area,
+                      "Largest file rect has strictly larger area than smallest file rect");
+
+            // Edge case: width = 0, height = 300 -> empty
+            std::vector<hs::TreemapRect> zero_w_rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 0.0f, 300.0f, zero_w_rects);
+            HS_EXPECT(zero_w_rects.empty(), "width == 0 produces empty treemap rects");
+
+            // Edge case: empty directory (0 bytes) -> empty
+            std::vector<hs::TreemapRect> empty_dir_rects;
+            hs::compute_squarified_treemap(*tree, empty_dir_id, 800.0f, 300.0f, empty_dir_rects);
+            HS_EXPECT(empty_dir_rects.empty(), "Empty directory (0 bytes) produces empty treemap rects");
+        }
+    }
+
+    // 2. Extreme skew (1 file of 10 GB + 200 tiny files of 4 KB on 800 x 300)
+    {
+        hs::RawScanResult scan = make_base_scan();
+        push_rec(scan, 5, 5, "D:", true, 0, 0);
+        constexpr hs::u64 kTenGb = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+        push_rec(scan, 10, 5, "giant.iso", false, kTenGb, kTenGb);
+        for (int i = 0; i < 200; ++i) {
+            char name_buf[32];
+            std::snprintf(name_buf, sizeof(name_buf), "tiny_%03d.dat", i);
+            push_rec(scan, static_cast<hs::u64>(100 + i), 5, name_buf, false, 4096ULL, 4096ULL);
+        }
+
+        hs::VolumeSpaceInfo space{};
+        auto tree = hs::DiskTree::build(std::move(scan), space);
+        HS_EXPECT(tree != nullptr, "Treemap extreme skew DiskTree built");
+        if (tree) {
+            std::vector<hs::TreemapRect> rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects);
+            const bool has_grouped = std::any_of(rects.begin(), rects.end(),
+                                                 [](const hs::TreemapRect& r) { return r.is_grouped; });
+            HS_EXPECT(has_grouped, "Extreme skew coalesces tiny tail into grouped tile");
+            HS_EXPECT(!rects.empty() && rects.size() < 40u,
+                      "Extreme skew rects count stays < 40");
+            verify_layout_invariants(rects, 800.0f, 300.0f,
+                                     "Extreme skew rects finite and within 800x300");
+        }
+    }
+
+    // 3. Resident-only directory (5 files with allocated_size == 0 and logical_size = 500..2500)
+    {
+        hs::RawScanResult scan = make_base_scan();
+        push_rec(scan, 5, 5, "D:", true, 0, 0);
+        for (int i = 0; i < 5; ++i) {
+            char name_buf[32];
+            std::snprintf(name_buf, sizeof(name_buf), "res_%d.txt", i);
+            const hs::u64 lsz = static_cast<hs::u64>((i + 1) * 500);
+            push_rec(scan, static_cast<hs::u64>(50 + i), 5, name_buf, false, lsz, 0ULL);
+        }
+
+        hs::VolumeSpaceInfo space{};
+        auto tree = hs::DiskTree::build(std::move(scan), space);
+        HS_EXPECT(tree != nullptr, "Treemap resident-only DiskTree built");
+        if (tree) {
+            std::vector<hs::TreemapRect> rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects);
+            HS_EXPECT(!rects.empty(),
+                      "Resident-only directory falls back to logical_size and produces rects");
+            verify_layout_invariants(rects, 800.0f, 300.0f,
+                                     "Resident-only rects finite and within 800x300");
+
+            // Invalid root_node_id produces empty rects
+            std::vector<hs::TreemapRect> invalid_rects;
+            hs::compute_squarified_treemap(*tree, hs::kInvalidId, 800.0f, 300.0f, invalid_rects);
+            HS_EXPECT(invalid_rects.empty(), "Invalid root_node_id produces empty treemap rects");
+        }
+    }
+
+    // 4. Depth bounding (6 nested dirs with default max_depth == 4 -> depths strictly < 4)
+    {
+        hs::RawScanResult scan = make_base_scan();
+        push_rec(scan, 5, 5, "D:", true, 0, 0);
+        hs::u64 parent = 5;
+        for (int d = 0; d < 6; ++d) {
+            char dname[16];
+            std::snprintf(dname, sizeof(dname), "L%d", d);
+            const hs::u64 dir_frn = static_cast<hs::u64>(20 + d);
+            push_rec(scan, dir_frn, parent, dname, true, 0, 0);
+            parent = dir_frn;
+        }
+        push_rec(scan, 99, parent, "deep.bin", false, 10485760ULL, 10485760ULL);
+
+        hs::VolumeSpaceInfo space{};
+        auto tree = hs::DiskTree::build(std::move(scan), space);
+        HS_EXPECT(tree != nullptr, "Treemap deep-nesting DiskTree built");
+        if (tree) {
+            std::vector<hs::TreemapRect> rects;
+            hs::compute_squarified_treemap(*tree, tree->root_id(), 800.0f, 300.0f, rects);
+            HS_EXPECT(!rects.empty(), "Deep-nesting tree produces bounded treemap rects");
+            bool depth_ok = true;
+            for (const auto& r : rects) {
+                if (r.depth >= 4u) {
+                    depth_ok = false;
+                    break;
+                }
+            }
+            HS_EXPECT(depth_ok, "Default max_depth=4 bounds treemap depth strictly < 4");
+            verify_layout_invariants(rects, 800.0f, 300.0f,
+                                     "Deep-nesting rects finite and within 800x300");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1936,6 +2177,7 @@ int main() {
     test_disk_scanner_folder_and_placeholder();
     test_cleanup_advisor_and_safety();
     test_duplicate_finder_three_stage();
+    test_treemap_layout_invariants();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);

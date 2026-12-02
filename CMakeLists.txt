@@ -65,6 +65,7 @@ add_library(hs_engine STATIC
     src/analyzer/disk_scanner.cpp
     src/analyzer/cleanup_advisor.cpp
     src/analyzer/duplicate_finder.cpp
+    src/analyzer/treemap_layout.cpp
     src/updater/updater.cpp
 )
 
@@ -92,6 +93,7 @@ add_executable(HyperSearch WIN32
     src/ui/icon_cache.cpp
     src/ui/shell_integration.cpp
     src/ui/preview_pane.cpp
+    src/ui/treemap_control.cpp
     src/ui/batch_rename_dialog.cpp
     src/ui/options_dialog.cpp
     src/ui/update_dialog.cpp
