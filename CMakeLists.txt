@@ -64,6 +64,7 @@ add_library(hs_engine STATIC
     src/analyzer/disk_tree.cpp
     src/analyzer/disk_scanner.cpp
     src/analyzer/cleanup_advisor.cpp
+    src/analyzer/duplicate_finder.cpp
     src/updater/updater.cpp
 )
 

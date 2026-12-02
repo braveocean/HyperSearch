@@ -1,6 +1,7 @@
 #include "analyzer/cleanup_advisor.h"
 #include "analyzer/disk_scanner.h"
 #include "analyzer/disk_tree.h"
+#include "analyzer/duplicate_finder.h"
 #include "core/block_arena.h"
 #include "core/compact_columns.h"
 #include "core/pinyin.h"
@@ -1706,6 +1707,219 @@ void test_cleanup_advisor_and_safety() {
     }
 }
 
+void test_duplicate_finder_three_stage() {
+    std::printf("Running test_duplicate_finder_three_stage...\n");
+
+    wchar_t tmp_base[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp_base);
+    const std::wstring root_w = std::wstring(tmp_base) + L"hs_dup_finder_test_" +
+                                std::to_wstring(GetCurrentProcessId());
+    const std::wstring dup_a_w = root_w + L"\\dup_a.bin";
+    const std::wstring dup_b_w = root_w + L"\\dup_b.bin";
+    const std::wstring tail_diff_w = root_w + L"\\head_same_tail_diff.bin";
+    const std::wstring gap_diff_w = root_w + L"\\head_mid_tail_same_gap_diff.bin";
+    const std::wstring small_w = root_w + L"\\small.bin";
+    const std::wstring short_dup_a_w = root_w + L"\\short_dup_a.bin";
+    const std::wstring short_dup_b_w = root_w + L"\\short_dup_b.bin";
+
+    auto cleanup_tmp = [&]() {
+        DeleteFileW(dup_a_w.c_str());
+        DeleteFileW(dup_b_w.c_str());
+        DeleteFileW(tail_diff_w.c_str());
+        DeleteFileW(gap_diff_w.c_str());
+        DeleteFileW(small_w.c_str());
+        DeleteFileW(short_dup_a_w.c_str());
+        DeleteFileW(short_dup_b_w.c_str());
+        RemoveDirectoryW(root_w.c_str());
+    };
+    cleanup_tmp();
+
+    HS_EXPECT(CreateDirectoryW(root_w.c_str(), nullptr) != 0, "Created temp duplicate test dir");
+
+    constexpr size_t kFileBytes = 256u * 1024u;
+    std::vector<hs::u8> base_buf(kFileBytes);
+    for (size_t i = 0; i < kFileBytes; ++i) {
+        base_buf[i] = static_cast<hs::u8>((i * 131u + (i >> 8) * 17u) & 0xFFu);
+    }
+
+    auto write_buf = [](const std::wstring& path, const std::vector<hs::u8>& data) -> bool {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const BOOL ok = WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+        CloseHandle(h);
+        return ok != 0 && written == static_cast<DWORD>(data.size());
+    };
+
+    HS_EXPECT(write_buf(dup_a_w, base_buf), "Wrote dup_a.bin (256 KB)");
+    HS_EXPECT(write_buf(dup_b_w, base_buf), "Wrote dup_b.bin (256 KB)");
+
+    {
+        auto tail_diff = base_buf;
+        tail_diff.back() ^= 0xFFu;
+        HS_EXPECT(write_buf(tail_diff_w, tail_diff), "Wrote head_same_tail_diff.bin (256 KB)");
+    }
+
+    {
+        auto gap_diff = base_buf;
+        gap_diff[80u * 1024u] ^= 0xFFu;
+        HS_EXPECT(write_buf(gap_diff_w, gap_diff), "Wrote head_mid_tail_same_gap_diff.bin (256 KB)");
+    }
+
+    {
+        std::vector<hs::u8> small_buf(16u * 1024u, 0x5Au);
+        HS_EXPECT(write_buf(small_w, small_buf), "Wrote small.bin (16 KB)");
+    }
+
+    const std::string root_utf8 = hs::utf16_to_utf8(root_w);
+    const hs::DiskScanResult res = hs::DiskScanner::scan(hs::DiskScanner::make_folder_target(root_utf8));
+    HS_EXPECT(res.success && res.tree != nullptr, "Scanned duplicate test folder");
+    if (!res.tree) {
+        cleanup_tmp();
+        return;
+    }
+
+    const auto candidates = hs::DuplicateFinder::collect_candidates(*res.tree, 100ULL * 1024ULL);
+    HS_EXPECT(candidates.size() == 4u, "collect_candidates returns 4 files >= 100 KB (small.bin excluded)");
+
+    const auto groups = hs::DuplicateFinder::find_duplicates(candidates, { 100ULL * 1024ULL, 2u });
+    HS_EXPECT(groups.size() == 1u, "find_duplicates returns exactly 1 duplicate group");
+    if (groups.size() == 1u) {
+        const auto& g = groups[0];
+        HS_EXPECT(g.node_ids.size() == 2u, "Duplicate group has 2 members");
+        if (g.node_ids.size() == 2u) {
+            const std::string_view n0 = res.tree->name(g.node_ids[0]);
+            const std::string_view n1 = res.tree->name(g.node_ids[1]);
+            const bool names_match =
+                (n0 == "dup_a.bin" && n1 == "dup_b.bin") ||
+                (n0 == "dup_b.bin" && n1 == "dup_a.bin");
+            HS_EXPECT(names_match,
+                      "Duplicate group contains only dup_a.bin and dup_b.bin (gap diff eliminated by Stage 3)");
+        }
+        HS_EXPECT(g.logical_size == 256ULL * 1024ULL && g.wasted_bytes > 0ULL,
+                  "Duplicate group logical_size == 256 KB and wasted_bytes > 0");
+
+        // Verify SHA-256 digest matches SelfUpdater::compute_file_sha256
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string hex;
+        hex.reserve(64);
+        for (hs::u8 b : g.sha256) {
+            hex.push_back(kHex[b >> 4]);
+            hex.push_back(kHex[b & 0x0Fu]);
+        }
+        HS_EXPECT(hex == hs::SelfUpdater::compute_file_sha256(dup_a_w),
+                  "DuplicateGroup sha256 matches full-file BCrypt SHA-256");
+    }
+
+    // Progress callback check across all 3 stages
+    {
+        bool saw_s1 = false;
+        bool saw_s2 = false;
+        bool saw_s3 = false;
+        const auto groups_cb = hs::DuplicateFinder::find_duplicates(
+            candidates,
+            { 100ULL * 1024ULL, 2u },
+            [&](const hs::DuplicateProgress& p) {
+                if (p.stage == 1u) saw_s1 = true;
+                if (p.stage == 2u) saw_s2 = true;
+                if (p.stage == 3u) saw_s3 = true;
+            },
+            nullptr);
+        HS_EXPECT(groups_cb.size() == 1u && saw_s1 && saw_s2 && saw_s3,
+                  "Progress callback emits stages 1, 2, and 3");
+    }
+
+    // Cancellation check
+    {
+        const std::atomic<bool> cancel_true{ true };
+        const auto cancelled = hs::DuplicateFinder::find_duplicates(
+            candidates, { 100ULL * 1024ULL, 2u }, nullptr, &cancel_true);
+        HS_EXPECT(cancelled.empty(), "find_duplicates returns empty when cancel_flag is true");
+    }
+
+    // Direct Stage 2 promotion check for files <= 192 KB (no Stage 3 needed)
+    {
+        std::vector<hs::u8> short_buf(128u * 1024u, 0x3Cu);
+        short_buf[64u * 1024u] = 0x7Eu;
+        HS_EXPECT(write_buf(short_dup_a_w, short_buf), "Wrote short_dup_a.bin (128 KB)");
+        HS_EXPECT(write_buf(short_dup_b_w, short_buf), "Wrote short_dup_b.bin (128 KB)");
+
+        const auto res_short = hs::DiskScanner::scan(hs::DiskScanner::make_folder_target(root_utf8));
+        HS_EXPECT(res_short.success && res_short.tree != nullptr, "Re-scanned folder with 128 KB duplicates");
+        if (res_short.tree) {
+            const auto cands_short = hs::DuplicateFinder::collect_candidates(*res_short.tree, 100ULL * 1024ULL);
+            bool saw_s3_for_short = false;
+            // Filter to only the 128 KB candidates so Stage 3 isn't triggered by 256 KB files
+            std::vector<hs::DuplicateCandidate> only_short;
+            for (const auto& c : cands_short) {
+                if (c.logical_size == 128ULL * 1024ULL) only_short.push_back(c);
+            }
+            const auto groups_short = hs::DuplicateFinder::find_duplicates(
+                only_short,
+                { 100ULL * 1024ULL, 2u },
+                [&](const hs::DuplicateProgress& p) {
+                    if (p.stage == 3u) saw_s3_for_short = true;
+                });
+            HS_EXPECT(groups_short.size() == 1u && !saw_s3_for_short &&
+                          groups_short[0].logical_size == 128ULL * 1024ULL,
+                      "Files <= 192 KB promote directly from Stage 2 without Stage 3");
+        }
+    }
+
+    cleanup_tmp();
+
+    // Synthetic DiskTree filter test: excludes dirs, hardlinks, system_meta, virtual, dead, and allocated_size == 0
+    {
+        hs::RawScanResult raw;
+        raw.volume.volume_id = 0;
+        raw.volume.drive_letter = L'D';
+        raw.volume.root_path = "D:";
+        raw.volume.fs_name = "NTFS";
+        raw.volume.is_ntfs = true;
+        raw.root_frn = 1;
+        raw.success = true;
+
+        auto push_rec = [&](hs::u64 frn, hs::u64 parent_frn, std::string_view nm,
+                            bool is_dir, hs::u64 logical, hs::u64 alloc, hs::u8 flags = 0) {
+            hs::RawRecord r{};
+            r.frn = frn;
+            r.parent_frn = parent_frn;
+            r.name_off = raw.names.append(nm);
+            r.name_len = static_cast<hs::u16>(nm.size());
+            r.is_dir = is_dir ? 1 : 0;
+            r.file_size = logical;
+            r.allocated_size = alloc;
+            r.flags = flags;
+            raw.records.push_back(r);
+        };
+
+        const hs::u64 kSz = 200ULL * 1024ULL;
+        push_rec(1, 1, "D:", true, 0, 0);
+        push_rec(2, 1, "keep_a.bin", false, kSz, kSz);
+        push_rec(3, 1, "keep_b.bin", false, kSz, kSz);
+        push_rec(4, 1, "hardlink.bin", false, kSz, kSz, hs::kRawFlagHardlinkDup);
+        push_rec(5, 1, "$SysMeta.bin", false, kSz, kSz, hs::kRawFlagSystemMeta);
+        push_rec(6, 1, "cloud_placeholder.bin", false, kSz, 0);
+        push_rec(7, 1, "to_delete.bin", false, kSz, kSz);
+
+        auto tree = hs::DiskTree::build(std::move(raw), hs::VolumeSpaceInfo{});
+        HS_EXPECT(tree != nullptr, "Synthetic duplicate filter DiskTree built");
+        if (tree) {
+            tree->append_virtual_node("virtual.bin", kSz);
+            for (hs::u32 i = 0; i < tree->node_count(); ++i) {
+                if (tree->name(i) == "to_delete.bin") {
+                    tree->mark_deleted(i);
+                    break;
+                }
+            }
+            const auto filtered = hs::DuplicateFinder::collect_candidates(*tree, 100ULL * 1024ULL);
+            HS_EXPECT(filtered.size() == 2u,
+                      "collect_candidates excludes dirs, hardlinks, system_meta, virtual, dead, and 0-alloc placeholders");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1721,6 +1935,7 @@ int main() {
     test_disk_tree_aggregation_and_deduction();
     test_disk_scanner_folder_and_placeholder();
     test_cleanup_advisor_and_safety();
+    test_duplicate_finder_three_stage();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);
