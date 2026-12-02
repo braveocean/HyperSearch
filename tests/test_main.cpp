@@ -1,3 +1,4 @@
+#include "analyzer/cleanup_advisor.h"
 #include "analyzer/disk_scanner.h"
 #include "analyzer/disk_tree.h"
 #include "core/block_arena.h"
@@ -1463,6 +1464,248 @@ void test_disk_scanner_folder_and_placeholder() {
     }
 }
 
+void test_cleanup_advisor_and_safety() {
+    std::printf("Running test_cleanup_advisor_and_safety...\n");
+
+    // 1. Safety assessments
+    HS_EXPECT(hs::assess_deletion_safety("C:\\", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "Drive root C:\\ is ReadOnlyBlocked");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$MFT", hs::kDiskNodeSystemMeta | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "C:\\$MFT with kDiskNodeSystemMeta is ReadOnlyBlocked");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\[系统保留 / 卷影副本]",
+                                         hs::kDiskNodeVirtual | hs::kDiskNodeSystemMeta | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "Virtual placeholder is ReadOnlyBlocked");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Windows\\System32\\ntoskrnl.exe", hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::CriticalProtected,
+              "Windows\\System32\\ntoskrnl.exe is CriticalProtected");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Windows", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::CriticalProtected,
+              "C:\\Windows is CriticalProtected");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\pagefile.sys", hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::CriticalProtected,
+              "C:\\pagefile.sys is CriticalProtected");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Program Files", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::CriticalProtected,
+              "C:\\Program Files is CriticalProtected");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Windows\\Temp", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Safe,
+              "C:\\Windows\\Temp is Safe");
+    HS_EXPECT(hs::assess_deletion_safety("D:\\Repo\\.git", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Caution,
+              "D:\\Repo\\.git is Caution");
+    HS_EXPECT(hs::assess_deletion_safety("D:\\Proj\\node_modules", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Safe,
+              "D:\\Proj\\node_modules is Safe");
+
+    // Additional safety edge cases
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Users\\Alice\\AppData\\Roaming", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Caution,
+              "AppData\\Roaming root is Caution");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Users\\Alice\\Documents", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Caution,
+              "Documents root is Caution");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\Users\\Alice\\Desktop", hs::kDiskNodeDir | hs::kDiskNodeAlive) ==
+                  hs::DeletionSafety::Caution,
+              "Desktop root is Caution");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$Recycle.Bin",
+                                         hs::kDiskNodeDir | hs::kDiskNodeAlive | hs::kDiskNodeSystemMeta) ==
+                  hs::DeletionSafety::ReadOnlyBlocked,
+              "Root $Recycle.Bin with SystemMeta is ReadOnlyBlocked directly");
+    HS_EXPECT(hs::assess_deletion_safety("C:\\$Recycle.Bin\\S-1-5-21\\old.tmp",
+                                         hs::kDiskNodeAlive | hs::kDiskNodeSystemMeta) ==
+                  hs::DeletionSafety::Safe,
+              "Item inside $Recycle.Bin is not ReadOnlyBlocked");
+
+    HS_EXPECT(hs::deletion_safety_label(hs::DeletionSafety::Safe) == "可安全清理" &&
+                  hs::deletion_safety_label(hs::DeletionSafety::Caution) == "请谨慎核实" &&
+                  hs::deletion_safety_label(hs::DeletionSafety::CriticalProtected) == "系统关键保护" &&
+                  hs::deletion_safety_label(hs::DeletionSafety::ReadOnlyBlocked) == "系统只读禁止",
+              "deletion_safety_label returns expected Chinese labels");
+    HS_EXPECT(hs::cleanup_category_label(hs::CleanupCategory::SystemTemp) == "系统临时与回收站" &&
+                  hs::cleanup_category_label(hs::CleanupCategory::AppAndGpuCache) == "浏览器与显卡缓存" &&
+                  hs::cleanup_category_label(hs::CleanupCategory::DevBuildCache) == "开发与引擎构建缓存" &&
+                  hs::cleanup_category_label(hs::CleanupCategory::LargeJunkFiles) == "大体积冗余文件",
+              "cleanup_category_label returns expected Chinese labels");
+
+    // 2. Synthetic DiskTree cleanup advisor test
+    constexpr hs::u64 kMB = 1024ULL * 1024ULL;
+    hs::RawScanResult scan;
+    scan.volume.volume_id = 0;
+    scan.volume.drive_letter = L'C';
+    scan.volume.root_path = "C:";
+    scan.volume.fs_name = "NTFS";
+    scan.volume.is_ntfs = true;
+    scan.root_frn = 5;
+    scan.success = true;
+
+    auto push_rec = [&](hs::u64 frn, hs::u64 parent_frn, std::string_view nm,
+                        bool is_dir, hs::u64 bytes, hs::u8 flags = 0) {
+        hs::RawRecord r{};
+        r.frn = frn;
+        r.parent_frn = parent_frn;
+        r.file_size = bytes;
+        r.allocated_size = bytes;
+        r.name_off = scan.names.append(nm);
+        r.name_len = static_cast<hs::u16>(nm.size());
+        r.is_dir = is_dir ? 1 : 0;
+        r.flags = flags;
+        r.attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+        scan.records.push_back(r);
+    };
+
+    push_rec(5, 5, "C:", true, 0);
+
+    // C:\Windows\Temp\a.tmp (50 MB)
+    push_rec(10, 5, "Windows", true, 0);
+    push_rec(11, 10, "Temp", true, 0);
+    push_rec(12, 11, "a.tmp", false, 50ULL * kMB);
+
+    // C:\Proj\node_modules\pkg\node_modules\inner\big.js (200 MB total)
+    push_rec(20, 5, "Proj", true, 0);
+    push_rec(21, 20, "node_modules", true, 0);
+    push_rec(22, 21, "pkg", true, 0);
+    push_rec(23, 22, "node_modules", true, 0);
+    push_rec(24, 23, "inner", true, 0);
+    push_rec(25, 24, "big.js", false, 200ULL * kMB);
+
+    // C:\Users\me\AppData\Local\NVIDIA\DXCache\s.bin (80 MB)
+    push_rec(30, 5, "Users", true, 0);
+    push_rec(31, 30, "me", true, 0);
+    push_rec(32, 31, "AppData", true, 0);
+    push_rec(33, 32, "Local", true, 0);
+    push_rec(34, 33, "NVIDIA", true, 0);
+    push_rec(35, 34, "DXCache", true, 0);
+    push_rec(36, 35, "s.bin", false, 80ULL * kMB);
+
+    // C:\Users\me\Downloads\ubuntu.iso (150 MB)
+    push_rec(40, 31, "Downloads", true, 0);
+    push_rec(41, 40, "ubuntu.iso", false, 150ULL * kMB);
+
+    // C:\Users\me\Videos\movie.mp4 (500 MB -> NOT flagged)
+    push_rec(50, 31, "Videos", true, 0);
+    push_rec(51, 50, "movie.mp4", false, 500ULL * kMB);
+
+    auto tree = hs::DiskTree::build(std::move(scan), hs::VolumeSpaceInfo{});
+    HS_EXPECT(tree != nullptr, "CleanupAdvisor synthetic DiskTree built");
+    if (!tree) return;
+
+    const hs::CleanupReport report = hs::CleanupAdvisor::analyze(*tree);
+    HS_EXPECT(report.items.size() == 4, "CleanupReport has exactly 4 items (nested node_modules deduplicated, movie.mp4 ignored)");
+    if (report.items.size() == 4) {
+        HS_EXPECT(report.items[0].allocated_size == 200ULL * kMB &&
+                      report.items[0].category == hs::CleanupCategory::DevBuildCache &&
+                      report.items[0].safety == hs::DeletionSafety::Safe &&
+                      tree->get_full_path_str(report.items[0].node_id) == "C:\\Proj\\node_modules",
+                  "Item 0 is outer C:\\Proj\\node_modules (200 MB, DevBuildCache)");
+        HS_EXPECT(report.items[1].allocated_size == 150ULL * kMB &&
+                      report.items[1].category == hs::CleanupCategory::LargeJunkFiles &&
+                      report.items[1].safety == hs::DeletionSafety::Safe &&
+                      report.items[1].file_count == 1u &&
+                      tree->get_full_path_str(report.items[1].node_id) == "C:\\Users\\me\\Downloads\\ubuntu.iso",
+                  "Item 1 is ubuntu.iso (150 MB, LargeJunkFiles)");
+        HS_EXPECT(report.items[2].allocated_size == 80ULL * kMB &&
+                      report.items[2].category == hs::CleanupCategory::AppAndGpuCache &&
+                      report.items[2].safety == hs::DeletionSafety::Safe &&
+                      tree->get_full_path_str(report.items[2].node_id) == "C:\\Users\\me\\AppData\\Local\\NVIDIA\\DXCache",
+                  "Item 2 is NVIDIA DXCache (80 MB, AppAndGpuCache)");
+        HS_EXPECT(report.items[3].allocated_size == 50ULL * kMB &&
+                      report.items[3].category == hs::CleanupCategory::SystemTemp &&
+                      report.items[3].safety == hs::DeletionSafety::Safe &&
+                      tree->get_full_path_str(report.items[3].node_id) == "C:\\Windows\\Temp",
+                  "Item 3 is C:\\Windows\\Temp (50 MB, SystemTemp)");
+    }
+
+    HS_EXPECT(report.category_bytes[static_cast<size_t>(hs::CleanupCategory::SystemTemp)] == 50ULL * kMB,
+              "SystemTemp category_bytes == 50 MB");
+    HS_EXPECT(report.category_bytes[static_cast<size_t>(hs::CleanupCategory::AppAndGpuCache)] == 80ULL * kMB,
+              "AppAndGpuCache category_bytes == 80 MB");
+    HS_EXPECT(report.category_bytes[static_cast<size_t>(hs::CleanupCategory::DevBuildCache)] == 200ULL * kMB,
+              "DevBuildCache category_bytes == 200 MB");
+    HS_EXPECT(report.category_bytes[static_cast<size_t>(hs::CleanupCategory::LargeJunkFiles)] == 150ULL * kMB,
+              "LargeJunkFiles category_bytes == 150 MB");
+    HS_EXPECT(report.total_reclaimable_bytes == 480ULL * kMB,
+              "total_reclaimable_bytes == 480 MB");
+
+    // 3. Additional rule coverage ($Recycle.Bin, DevBuildCache variants, LargeJunkFiles dmp/hardlink/dead)
+    {
+        hs::RawScanResult scan2;
+        scan2.volume.volume_id = 0;
+        scan2.volume.drive_letter = L'D';
+        scan2.volume.root_path = "D:";
+        scan2.volume.fs_name = "NTFS";
+        scan2.volume.is_ntfs = true;
+        scan2.root_frn = 5;
+        scan2.success = true;
+
+        auto push2 = [&](hs::u64 frn, hs::u64 parent_frn, std::string_view nm,
+                         bool is_dir, hs::u64 bytes, hs::u8 flags = 0) {
+            hs::RawRecord r{};
+            r.frn = frn;
+            r.parent_frn = parent_frn;
+            r.file_size = bytes;
+            r.allocated_size = (flags & hs::kRawFlagHardlinkDup) ? 0ULL : bytes;
+            r.name_off = scan2.names.append(nm);
+            r.name_len = static_cast<hs::u16>(nm.size());
+            r.is_dir = is_dir ? 1 : 0;
+            r.flags = flags;
+            r.attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+            scan2.records.push_back(r);
+        };
+
+        push2(5, 5, "D:", true, 0);
+        // D:\$Recycle.Bin (SystemMeta dir, should emit with Caution!)
+        push2(10, 5, "$Recycle.Bin", true, 0, hs::kRawFlagSystemMeta);
+        push2(11, 10, "S-1-5-21", true, 0, hs::kRawFlagSystemMeta);
+        push2(12, 11, "trashed.zip", false, 30ULL * kMB, hs::kRawFlagSystemMeta);
+
+        // D:\MyGame\Intermediate with MyGame.uproject sibling
+        push2(20, 5, "MyGame", true, 0);
+        push2(21, 20, "MyGame.uproject", false, 1024);
+        push2(22, 20, "Intermediate", true, 0);
+        push2(23, 22, "obj.o", false, 40ULL * kMB);
+
+        // D:\CppApp\build with CMakeCache.txt child
+        push2(30, 5, "CppApp", true, 0);
+        push2(31, 30, "build", true, 0);
+        push2(32, 31, "CMakeCache.txt", false, 4096);
+        push2(33, 31, "app.obj", false, 20ULL * kMB);
+
+        // D:\RustApp\target\debug with Cargo.toml in RustApp
+        push2(40, 5, "RustApp", true, 0);
+        push2(41, 40, "Cargo.toml", false, 512);
+        push2(42, 40, "target", true, 0);
+        push2(43, 42, "debug", true, 0);
+        push2(44, 43, "app.pdb", false, 25ULL * kMB);
+
+        // D:\Logs\crash.dmp (120 MB) + hardlink dup (ignored)
+        push2(50, 5, "Logs", true, 0);
+        push2(51, 50, "crash.dmp", false, 120ULL * kMB);
+        push2(51, 50, "crash_hl.dmp", false, 120ULL * kMB, hs::kRawFlagHardlinkDup);
+
+        // D:\$Extend\$UsnJrnl (SystemMeta non-Recycle.Bin -> skipped)
+        push2(60, 5, "$Extend", true, 0, hs::kRawFlagSystemMeta);
+        push2(61, 60, "huge.log", false, 200ULL * kMB, hs::kRawFlagSystemMeta);
+
+        auto tree2 = hs::DiskTree::build(std::move(scan2), hs::VolumeSpaceInfo{});
+        HS_EXPECT(tree2 != nullptr, "Extra CleanupAdvisor DiskTree built");
+        if (tree2) {
+            const auto rep2 = hs::CleanupAdvisor::analyze(*tree2);
+            HS_EXPECT(rep2.items.size() == 5, "Extra CleanupReport has 5 items ($Extend skipped, hardlink skipped)");
+            bool found_recycle_caution = false;
+            for (const auto& it : rep2.items) {
+                if (tree2->name(it.node_id) == "$Recycle.Bin") {
+                    found_recycle_caution = (it.category == hs::CleanupCategory::SystemTemp &&
+                                             it.safety == hs::DeletionSafety::Caution);
+                }
+            }
+            HS_EXPECT(found_recycle_caution, "$Recycle.Bin emitted as SystemTemp with Caution safety");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1477,6 +1720,7 @@ int main() {
     test_updater_json_and_semver();
     test_disk_tree_aggregation_and_deduction();
     test_disk_scanner_folder_and_placeholder();
+    test_cleanup_advisor_and_safety();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);
