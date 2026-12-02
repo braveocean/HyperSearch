@@ -7,6 +7,7 @@
 #include "core/compact_columns.h"
 #include "core/pinyin.h"
 #include "core/simd_search.h"
+#include "core/single_instance.h"
 #include "core/utf8.h"
 #include "index/db_persistence.h"
 #include "index/file_database.h"
@@ -2302,6 +2303,94 @@ void test_extend_system_meta_propagation_and_recycle_bin() {
     }
 }
 
+void test_single_instance_relaunch_handoff() {
+    std::printf("Running test_single_instance_relaunch_handoff...\n");
+
+    // 1. Startup flag parsing
+    {
+        const auto a = hs::parse_startup_args(L"--relaunch --force-rebuild --open-analyzer --wait-pid 4242");
+        HS_EXPECT(a.is_relaunch(), "relaunch flags set is_relaunch()");
+        HS_EXPECT(a.force_rebuild && a.open_analyzer && !a.start_minimized && a.wait_pid == 4242u,
+                  "parse_startup_args extracts force_rebuild, open_analyzer, and wait_pid");
+
+        const auto b = hs::parse_startup_args(L"--startup");
+        HS_EXPECT(b.start_minimized && !b.is_relaunch() && !b.open_analyzer && b.wait_pid == 0u,
+                  "parse_startup_args handles --startup without relaunch");
+
+        const auto c = hs::parse_startup_args(L"--updated-cleanup");
+        HS_EXPECT(c.updated_cleanup && c.is_relaunch(),
+                  "--updated-cleanup enables relaunch handoff");
+    }
+
+    // 2. Real Win32 Mutex handoff across threads (simulates old instance exiting while elevated instance starts)
+    const std::wstring mutex_name = L"Local\\HyperSearchTestSingleInst_" +
+                                    std::to_wstring(GetCurrentProcessId());
+    hs::SingleInstanceGuard old_guard;
+    HS_EXPECT(old_guard.acquire(mutex_name.c_str(), false, 0, 0),
+              "Initial instance acquires single-instance mutex");
+
+    // Normal duplicate launch (non-relaunch) must fail immediately while old instance holds mutex
+    bool dup_acquired = true;
+    std::thread t_dup([&]() {
+        hs::SingleInstanceGuard dup_guard;
+        dup_acquired = dup_guard.acquire(mutex_name.c_str(), false, 0, 0);
+    });
+    t_dup.join();
+    HS_EXPECT(!dup_acquired, "Non-relaunch duplicate instance does not acquire held mutex");
+
+    // Relaunching elevated instance waits cleanly for old_guard.release() and acquires ownership
+    std::atomic<bool> relaunch_acquired{ false };
+    std::atomic<bool> waiter_started{ false };
+    std::thread t_relaunch([&]() {
+        waiter_started.store(true, std::memory_order_release);
+        hs::SingleInstanceGuard new_guard;
+        const bool ok = new_guard.acquire(mutex_name.c_str(), true, 0, 5000);
+        relaunch_acquired.store(ok, std::memory_order_release);
+        new_guard.release();
+    });
+    while (!waiter_started.load(std::memory_order_acquire)) {
+        Sleep(1);
+    }
+    Sleep(80);
+    old_guard.release();
+    t_relaunch.join();
+    HS_EXPECT(relaunch_acquired.load(),
+              "Relaunching instance waits for old instance release and cleanly acquires mutex");
+
+    // 3. FsMonitor::stop() stress test on idle directory (must never deadlock!)
+    {
+        wchar_t tmp_base[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp_base);
+        const std::wstring mon_dir = std::wstring(tmp_base) + L"hs_fsmon_stop_test_" +
+                                     std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(mon_dir.c_str(), nullptr);
+
+        hs::VolumeInfo vol{};
+        vol.volume_id = 0;
+        vol.drive_letter = 0;
+        vol.root_path = hs::utf16_to_utf8(mon_dir);
+        vol.fs_name = "FOLDER";
+        vol.is_ntfs = false;
+
+        std::vector<hs::VolumeInfo> vols = { vol };
+        hs::FsMonitor mon;
+        bool all_fast = true;
+        for (int iter = 0; iter < 6; ++iter) {
+            mon.start(vols, [](const std::vector<hs::FsChangeEvent>&, hs::u8, hs::i64) {});
+            if (iter % 2 == 1) Sleep(15); // test both immediate-stop race and active ReadDirectoryChangesW stop
+            const auto t0 = GetTickCount64();
+            mon.stop();
+            if (GetTickCount64() - t0 > 2000ULL) {
+                all_fast = false;
+                break;
+            }
+        }
+        RemoveDirectoryW(mon_dir.c_str());
+        HS_EXPECT(all_fast && !mon.is_running(),
+                  "FsMonitor::stop() exits promptly on idle directory without hanging");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2320,6 +2409,7 @@ int main() {
     test_duplicate_finder_three_stage();
     test_treemap_layout_invariants();
     test_extend_system_meta_propagation_and_recycle_bin();
+    test_single_instance_relaunch_handoff();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);

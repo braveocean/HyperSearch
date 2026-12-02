@@ -64,7 +64,7 @@ private:
     std::atomic<bool>        using_usn_{ false };
     ChangeBatchCallback      callback_;
     std::vector<std::thread> threads_;
-    std::vector<void*>       handles_; // Win32 HANDLEs cancelled via CancelIoEx on stop()
+    void*                    stop_event_ = nullptr; // Manual-reset Win32 event for race-free stop()
 };
 
 } // namespace hs

@@ -14,6 +14,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,7 +30,12 @@ public:
     MainWindow();
     ~MainWindow();
 
-    bool create(HINSTANCE hinst, int show_cmd, bool start_minimized = false);
+    bool create(HINSTANCE hinst,
+                int show_cmd,
+                bool start_minimized = false,
+                bool force_rebuild = false,
+                bool open_analyzer = false,
+                std::function<void()> on_release_instance_mutex = nullptr);
     int  run_message_loop();
 
     static constexpr UINT kMsgActivateExisting = WM_APP + 101;
@@ -93,7 +99,7 @@ private:
     void rename_selected();
     void delete_selected();
     void export_results_csv();
-    void relaunch_as_admin();
+    void relaunch_as_admin(bool reopen_analyzer = false);
     void save_database_now();
     void toggle_visibility();
 
@@ -120,7 +126,9 @@ private:
     NOTIFYICONDATAW nid_{};
     bool         tray_added_ = false;
     bool         really_closing_ = false;
+    bool         skip_save_on_exit_ = false;
     bool         compact_density_ = true;
+    std::function<void()> on_release_instance_mutex_;
 
     // Engine core
     FileDatabase db_;

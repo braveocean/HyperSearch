@@ -143,10 +143,10 @@ FsMonitor::~FsMonitor() {
 void FsMonitor::start(const std::vector<VolumeInfo>& volumes, ChangeBatchCallback cb) {
     stop();
     callback_ = std::move(cb);
-    running_.store(true);
-    using_usn_.store(false);
+    stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    running_.store(true, std::memory_order_release);
+    using_usn_.store(false, std::memory_order_release);
 
-    handles_.resize(volumes.size(), nullptr);
     for (size_t i = 0; i < volumes.size(); ++i) {
         const auto& v = volumes[i];
         if (v.is_ntfs && v.usn_journal_id != 0) {
@@ -158,17 +158,18 @@ void FsMonitor::start(const std::vector<VolumeInfo>& volumes, ChangeBatchCallbac
 }
 
 void FsMonitor::stop() {
-    if (!running_.exchange(false)) return;
-    for (void* p : handles_) {
-        if (p && p != INVALID_HANDLE_VALUE) {
-            CancelIoEx(static_cast<HANDLE>(p), nullptr);
-        }
+    if (!running_.exchange(false, std::memory_order_acq_rel)) return;
+    if (stop_event_) {
+        SetEvent(static_cast<HANDLE>(stop_event_));
     }
     for (auto& t : threads_) {
         if (t.joinable()) t.join();
     }
     threads_.clear();
-    handles_.clear();
+    if (stop_event_) {
+        CloseHandle(static_cast<HANDLE>(stop_event_));
+        stop_event_ = nullptr;
+    }
 }
 
 void FsMonitor::usn_worker(VolumeInfo vol) {
@@ -185,10 +186,10 @@ void FsMonitor::usn_worker(VolumeInfo vol) {
         return;
     }
 
-    if (vol.volume_id < handles_.size()) handles_[vol.volume_id] = h;
-    using_usn_.store(true);
+    using_usn_.store(true, std::memory_order_release);
 
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE stop_ev = static_cast<HANDLE>(stop_event_);
     std::vector<u8> buf(64 * 1024);
     std::vector<FsChangeEvent> batch;
     batch.reserve(256);
@@ -201,7 +202,7 @@ void FsMonitor::usn_worker(VolumeInfo vol) {
     rjd.BytesToWaitFor = 1;
     rjd.UsnJournalID = vol.usn_journal_id;
 
-    while (running_.load(std::memory_order_relaxed)) {
+    while (running_.load(std::memory_order_acquire)) {
         ResetEvent(ev);
         OVERLAPPED ov{};
         ov.hEvent = ev;
@@ -211,14 +212,25 @@ void FsMonitor::usn_worker(VolumeInfo vol) {
         if (!ok) {
             const DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
-                if (!GetOverlappedResult(h, &ov, &got, TRUE)) {
-                    if (!running_.load()) break;
-                    Sleep(100);
+                HANDLE waits[2] = { ev, stop_ev };
+                const DWORD count = stop_ev ? 2u : 1u;
+                const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+                if (wr != WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) {
+                    CancelIoEx(h, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h, &ov, &dummy, TRUE);
+                    break;
+                }
+                if (!GetOverlappedResult(h, &ov, &got, FALSE)) {
+                    if (!running_.load(std::memory_order_acquire)) break;
+                    if (stop_ev) WaitForSingleObject(stop_ev, 100);
+                    else Sleep(100);
                     continue;
                 }
             } else {
-                if (!running_.load()) break;
-                Sleep(250);
+                if (!running_.load(std::memory_order_acquire)) break;
+                if (stop_ev) WaitForSingleObject(stop_ev, 250);
+                else Sleep(250);
                 continue;
             }
         }
@@ -230,15 +242,15 @@ void FsMonitor::usn_worker(VolumeInfo vol) {
             rjd.StartUsn = next_usn;
 
             // Coalesce burst changes (~50ms) before notifying DB
-            if (!batch.empty() && callback_) {
+            if (!batch.empty() && callback_ && running_.load(std::memory_order_acquire)) {
                 callback_(batch, vol.volume_id, next_usn);
-                Sleep(50);
+                if (stop_ev) WaitForSingleObject(stop_ev, 50);
+                else Sleep(50);
             }
         }
     }
 
     CloseHandle(ev);
-    if (vol.volume_id < handles_.size()) handles_[vol.volume_id] = nullptr;
     CloseHandle(h);
 }
 
@@ -256,9 +268,8 @@ void FsMonitor::dir_watch_worker(VolumeInfo vol) {
         nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
 
-    if (vol.volume_id < handles_.size()) handles_[vol.volume_id] = h;
-
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE stop_ev = static_cast<HANDLE>(stop_event_);
     std::vector<u8> buf(64 * 1024);
     std::vector<FsChangeEvent> batch;
     std::string pending_old_name;
@@ -269,7 +280,7 @@ void FsMonitor::dir_watch_worker(VolumeInfo vol) {
         FILE_NOTIFY_CHANGE_SIZE |
         FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-    while (running_.load(std::memory_order_relaxed)) {
+    while (running_.load(std::memory_order_acquire)) {
         ResetEvent(ev);
         OVERLAPPED ov{};
         ov.hEvent = ev;
@@ -278,12 +289,22 @@ void FsMonitor::dir_watch_worker(VolumeInfo vol) {
             h, buf.data(), static_cast<DWORD>(buf.size()),
             TRUE, kFilter, &got, &ov, nullptr);
         if (!ok) {
-            if (!running_.load()) break;
-            Sleep(250);
+            if (!running_.load(std::memory_order_acquire)) break;
+            if (stop_ev) WaitForSingleObject(stop_ev, 250);
+            else Sleep(250);
             continue;
         }
-        if (!GetOverlappedResult(h, &ov, &got, TRUE) || got == 0) {
-            if (!running_.load()) break;
+        HANDLE waits[2] = { ev, stop_ev };
+        const DWORD count = stop_ev ? 2u : 1u;
+        const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+        if (wr != WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) {
+            CancelIoEx(h, &ov);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
+            break;
+        }
+        if (!GetOverlappedResult(h, &ov, &got, FALSE) || got == 0) {
+            if (!running_.load(std::memory_order_acquire)) break;
             continue;
         }
 
@@ -333,14 +354,14 @@ void FsMonitor::dir_watch_worker(VolumeInfo vol) {
             batch.swap(dedup);
         }
 
-        if (!batch.empty() && callback_) {
+        if (!batch.empty() && callback_ && running_.load(std::memory_order_acquire)) {
             callback_(batch, vol.volume_id, 0);
-            Sleep(120);
+            if (stop_ev) WaitForSingleObject(stop_ev, 120);
+            else Sleep(120);
         }
     }
 
     CloseHandle(ev);
-    if (vol.volume_id < handles_.size()) handles_[vol.volume_id] = nullptr;
     CloseHandle(h);
 }
 

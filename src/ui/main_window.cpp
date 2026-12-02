@@ -153,16 +153,23 @@ MainWindow::~MainWindow() {
     cancel_index_.store(true);
     query_req_cv_.notify_all();
     fs_monitor_.stop();
+    if (index_thread_.joinable()) index_thread_.join();
+    fs_monitor_.stop();
     icon_cache_.stop();
     if (query_thread_.joinable()) query_thread_.join();
-    if (index_thread_.joinable()) index_thread_.join();
     if (update_check_thread_.joinable()) update_check_thread_.join();
     remove_tray_icon();
     free_theme_palette(theme_);
 }
 
-bool MainWindow::create(HINSTANCE hinst, int show_cmd, bool start_minimized) {
+bool MainWindow::create(HINSTANCE hinst,
+                        int show_cmd,
+                        bool start_minimized,
+                        bool force_rebuild,
+                        bool open_analyzer,
+                        std::function<void()> on_release_instance_mutex) {
     hinst_ = hinst;
+    on_release_instance_mutex_ = std::move(on_release_instance_mutex);
     settings_ = load_app_settings();
     search_opts_.use_pinyin   = settings_.default_pinyin;
     search_opts_.fuzzy_pinyin = settings_.fuzzy_pinyin;
@@ -215,7 +222,10 @@ bool MainWindow::create(HINSTANCE hinst, int show_cmd, bool start_minimized) {
         SetFocus(edit_search_);
     }
 
-    start_indexing(false);
+    start_indexing(force_rebuild);
+    if (open_analyzer) {
+        open_disk_analyzer();
+    }
     if (settings_.check_updates) {
         start_silent_update_check();
     }
@@ -1141,12 +1151,42 @@ void MainWindow::export_results_csv() {
     CloseHandle(h);
 }
 
-void MainWindow::relaunch_as_admin() {
-    wchar_t exe[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return;
-    HINSTANCE hi = ShellExecuteW(hwnd_, L"runas", exe, L"--force-rebuild", nullptr, SW_SHOWNORMAL);
+void MainWindow::relaunch_as_admin(bool reopen_analyzer) {
+    std::wstring exe(MAX_PATH * 4, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (n == 0 || n >= exe.size()) return;
+    exe.resize(n);
+
+    std::wstring args = L"--relaunch --force-rebuild --wait-pid " +
+                        std::to_wstring(GetCurrentProcessId());
+    if (reopen_analyzer) {
+        args += L" --open-analyzer";
+    }
+
+    HWND parent = hwnd_;
+    if (reopen_analyzer && disk_analyzer_ && disk_analyzer_->is_open()) {
+        parent = disk_analyzer_->hwnd();
+    }
+
+    HINSTANCE hi = ShellExecuteW(parent, L"runas", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(hi) > 32) {
+        // Release global hotkey, tray icon, analyzer window, and single-instance mutex immediately
+        // so the newly elevated instance wakes from WaitForSingleObject without stalling on teardown.
+        skip_save_on_exit_ = true;
         really_closing_ = true;
+        cancel_index_.store(true, std::memory_order_release);
+        UnregisterHotKey(hwnd_, kHotkeyIdToggle);
+        remove_tray_icon();
+        if (disk_analyzer_) {
+            disk_analyzer_->close_and_destroy();
+            if (!disk_analyzer_->is_in_modal()) {
+                disk_analyzer_.reset();
+            }
+        }
+        ShowWindow(hwnd_, SW_HIDE);
+        if (on_release_instance_mutex_) {
+            on_release_instance_mutex_();
+        }
         DestroyWindow(hwnd_);
     }
 }
@@ -1364,7 +1404,7 @@ void MainWindow::on_command(int id, int code) {
         case kCmdFileOpenFolder: open_selected_folder(); break;
         case kCmdFileExportCsv:  export_results_csv(); break;
         case kCmdFileSaveDb:    save_database_now(); break;
-        case kCmdFileElevate:   relaunch_as_admin(); break;
+        case kCmdFileElevate:   relaunch_as_admin(disk_analyzer_ && disk_analyzer_->is_open()); break;
         case kCmdFileExit:
         case kCmdTrayExit:
             really_closing_ = true;
@@ -1643,7 +1683,7 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_RELAUNCH_ADMIN:
-            self->relaunch_as_admin();
+            self->relaunch_as_admin(true);
             return 0;
 
         case WM_TIMER:
@@ -1700,7 +1740,9 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     self->disk_analyzer_.reset();
                 }
             }
-            self->save_database_now();
+            if (!self->skip_save_on_exit_) {
+                self->save_database_now();
+            }
             self->remove_tray_icon();
             PostQuitMessage(0);
             return 0;
