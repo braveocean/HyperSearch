@@ -22,6 +22,8 @@
 
 namespace hs {
 
+class DiskAnalyzerWindow;
+
 class MainWindow {
 public:
     MainWindow();
@@ -38,8 +40,9 @@ private:
     static constexpr UINT WM_INDEX_READY      = WM_APP + 3;
     static constexpr UINT WM_QUERY_DONE       = WM_APP + 4;
     static constexpr UINT WM_USN_UPDATED      = WM_APP + 5;
-    static constexpr UINT WM_UPDATE_AVAILABLE = WM_APP + 6;
-    static constexpr UINT WM_TRAY_ICON        = WM_APP + 7;
+    static constexpr UINT WM_UPDATE_AVAILABLE     = WM_APP + 6;
+    static constexpr UINT WM_TRAY_ICON            = WM_APP + 7;
+    static constexpr UINT WM_DISK_ANALYZER_CLOSED = WM_APP + 8;
 
     static constexpr int      kHotkeyIdToggle      = 1;
     static constexpr UINT_PTR kTimerSelectionSync  = 101;
@@ -59,6 +62,8 @@ private:
     void schedule_selection_sync();
     void toggle_auto_start();
     void open_options_dialog();
+    void open_disk_analyzer();
+    void search_folder_in_main(const std::string& dir_utf8);
 
     // Background indexing & querying
     void start_indexing(bool force_rebuild);
@@ -101,6 +106,7 @@ private:
     HWND         btn_pinyin_ = nullptr;
     HWND         combo_filter_ = nullptr;
     HWND         btn_preview_ = nullptr;
+    HWND         btn_disk_analyzer_ = nullptr;
     HWND         listview_ = nullptr;
     HWND         statusbar_ = nullptr;
     HMENU        menu_bar_ = nullptr;
@@ -109,6 +115,7 @@ private:
     AppSettings  settings_{};
     IconCache    icon_cache_;
     PreviewPane  preview_pane_;
+    std::unique_ptr<DiskAnalyzerWindow> disk_analyzer_;
     NOTIFYICONDATAW nid_{};
     bool         tray_added_ = false;
     bool         really_closing_ = false;

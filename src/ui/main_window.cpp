@@ -7,6 +7,7 @@
 #include "ntfs/dir_scanner.h"
 #include "ui/shell_integration.h"
 #include "ui/batch_rename_dialog.h"
+#include "ui/disk_analyzer_window.h"
 #include "ui/options_dialog.h"
 #include "ui/update_dialog.h"
 
@@ -33,6 +34,7 @@ constexpr int kIdComboFilter     = 1007;
 constexpr int kIdBtnPreview      = 1008;
 constexpr int kIdListView        = 1009;
 constexpr int kIdStatusBar       = 1010;
+constexpr int kIdBtnDiskAnalyzer = 1011;
 
 constexpr int kCmdFileOpen       = 2000;
 constexpr int kCmdFileOpenFolder = 2005;
@@ -65,19 +67,21 @@ constexpr int kCmdBmDoc          = 2404;
 constexpr int kCmdBmPic          = 2405;
 constexpr int kCmdBmClear        = 2406;
 
-constexpr int kCmdToolsAutoStart = 2500;
-constexpr int kCmdToolsRebuild   = 2501;
-constexpr int kCmdToolsOpenDbDir = 2502;
-constexpr int kCmdToolsOptions   = 2503;
+constexpr int kCmdToolsAutoStart    = 2500;
+constexpr int kCmdToolsRebuild      = 2501;
+constexpr int kCmdToolsOpenDbDir    = 2502;
+constexpr int kCmdToolsOptions      = 2503;
+constexpr int kCmdToolsDiskAnalyzer = 2504;
 
 constexpr int kCmdHelpUpdate     = 2601;
 constexpr int kCmdHelpAbout      = 2602;
 
-constexpr int kCmdTrayShow       = 2701;
-constexpr int kCmdTrayAutoStart  = 2702;
-constexpr int kCmdTrayOptions    = 2703;
-constexpr int kCmdTrayUpdate     = 2704;
-constexpr int kCmdTrayExit       = 2705;
+constexpr int kCmdTrayShow         = 2701;
+constexpr int kCmdTrayAutoStart    = 2702;
+constexpr int kCmdTrayOptions      = 2703;
+constexpr int kCmdTrayUpdate       = 2704;
+constexpr int kCmdTrayExit         = 2705;
+constexpr int kCmdTrayDiskAnalyzer = 2706;
 
 // Zero-allocation UTF-8 -> caller wchar_t buffer (ASCII fast-path)
 static void utf8_to_wide_buf(std::string_view s, wchar_t* dst, int dst_cap) noexcept {
@@ -141,6 +145,10 @@ MainWindow::MainWindow() {
 }
 
 MainWindow::~MainWindow() {
+    if (disk_analyzer_) {
+        disk_analyzer_->close_and_destroy();
+        disk_analyzer_.reset();
+    }
     shutting_down_.store(true);
     cancel_index_.store(true);
     query_req_cv_.notify_all();
@@ -268,6 +276,8 @@ void MainWindow::create_menus() {
     AppendMenuW(menu_bar_, MF_POPUP, reinterpret_cast<UINT_PTR>(mBm), L"书签(&B)");
 
     HMENU mTools = CreatePopupMenu();
+    AppendMenuW(mTools, MF_STRING, kCmdToolsDiskAnalyzer, L"磁盘空间分析 (WizTree)...\tCtrl+D");
+    AppendMenuW(mTools, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mTools, MF_STRING | (settings_.auto_start ? MF_CHECKED : MF_UNCHECKED),
                 kCmdToolsAutoStart, L"随系统自动启动 (开机后台托盘)");
     AppendMenuW(mTools, MF_STRING, kCmdToolsOptions,   L"选项(&O)...\tCtrl+,");
@@ -321,6 +331,10 @@ void MainWindow::create_controls() {
     SendMessageW(combo_filter_, CB_SETCURSEL, 0, 0);
 
     btn_preview_ = make_toggle(kIdBtnPreview, L"预览", settings_.show_preview_pane);
+
+    btn_disk_analyzer_ = CreateWindowExW(
+        0, L"BUTTON", L"空间", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 54, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnDiskAnalyzer)), hinst_, nullptr);
 
     listview_ = CreateWindowExW(
         0, WC_LISTVIEWW, L"",
@@ -388,6 +402,7 @@ void MainWindow::apply_theme(bool dark) {
     SetWindowTheme(listview_, theme_name, nullptr);
     SetWindowTheme(combo_filter_, dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
     SetWindowTheme(edit_search_, dark ? L"DarkMode_CFD" : L"Explorer", nullptr);
+    SetWindowTheme(btn_disk_analyzer_, theme_name, nullptr);
 
     ListView_SetBkColor(listview_, theme_.bg);
     ListView_SetTextBkColor(listview_, theme_.bg);
@@ -397,7 +412,7 @@ void MainWindow::apply_theme(bool dark) {
     if (hdr) SetWindowTheme(hdr, dark ? L"DarkMode_ItemsView" : L"Explorer", nullptr);
 
     for (HWND c : { edit_search_, btn_case_, btn_word_, btn_path_, btn_regex_,
-                    btn_pinyin_, combo_filter_, btn_preview_, listview_, statusbar_ }) {
+                    btn_pinyin_, combo_filter_, btn_preview_, btn_disk_analyzer_, listview_, statusbar_ }) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(theme_.font_ui), TRUE);
     }
 
@@ -405,6 +420,9 @@ void MainWindow::apply_theme(bool dark) {
     layout();
 
     preview_pane_.set_theme(&theme_);
+    if (disk_analyzer_ && disk_analyzer_->is_open()) {
+        disk_analyzer_->apply_theme(dark);
+    }
     InvalidateRect(hwnd_, nullptr, TRUE);
     InvalidateRect(listview_, nullptr, TRUE);
 }
@@ -438,13 +456,16 @@ void MainWindow::layout() {
     SendMessageW(statusbar_, SB_SETPARTS, 4, reinterpret_cast<LPARAM>(parts));
 
     // Top search bar controls right-to-left (all strictly aligned at y = pad, height = bar_h)
-    const int btn_w = scale_dpi(32, theme_.dpi);
-    const int gap   = scale_dpi(4, theme_.dpi);
+    const int btn_w  = scale_dpi(32, theme_.dpi);
+    const int gap    = scale_dpi(4, theme_.dpi);
     const int prev_w = scale_dpi(54, theme_.dpi);
+    const int da_w   = scale_dpi(54, theme_.dpi);
     const int flt_w  = scale_dpi(132, theme_.dpi);
 
     int rx = W - pad;
-    rx -= prev_w;
+    rx -= da_w;
+    MoveWindow(btn_disk_analyzer_, rx, pad, da_w, bar_h, TRUE);
+    rx -= gap + prev_w;
     MoveWindow(btn_preview_, rx, pad, prev_w, bar_h, TRUE);
     rx -= gap + flt_w;
     MoveWindow(combo_filter_, rx, pad, flt_w, scale_dpi(240, theme_.dpi), TRUE);
@@ -1186,6 +1207,60 @@ void MainWindow::open_options_dialog() {
     }
 }
 
+void MainWindow::open_disk_analyzer() {
+    if (disk_analyzer_ && disk_analyzer_->is_open()) {
+        disk_analyzer_->bring_to_front();
+        return;
+    }
+    disk_analyzer_.reset();
+    disk_analyzer_ = std::make_unique<DiskAnalyzerWindow>(
+        hinst_,
+        theme_.dark,
+        [this](const std::string& dir) { search_folder_in_main(dir); },
+        [this]() { relaunch_as_admin(); },
+        [this]() {
+            if (hwnd_ && IsWindow(hwnd_)) {
+                PostMessageW(hwnd_, WM_DISK_ANALYZER_CLOSED, 0, 0);
+            }
+        });
+    if (!disk_analyzer_->create_and_show(hwnd_)) {
+        disk_analyzer_.reset();
+    }
+}
+
+void MainWindow::search_folder_in_main(const std::string& dir_utf8) {
+    std::string dir = dir_utf8;
+    while (!dir.empty() && (dir.back() == ' ' || dir.back() == '\t')) dir.pop_back();
+    while (!dir.empty() && (dir.front() == ' ' || dir.front() == '\t')) dir.erase(dir.begin());
+    if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') {
+        dir = dir.substr(1, dir.size() - 2);
+    }
+    if (dir.empty()) return;
+
+    std::replace(dir.begin(), dir.end(), '/', '\\');
+    if (dir.back() != '\\') {
+        dir.push_back('\\');
+    }
+    const bool needs_quote = (dir.find(' ') != std::string::npos ||
+                              dir.find('|') != std::string::npos ||
+                              dir.find('<') != std::string::npos ||
+                              dir.find('>') != std::string::npos);
+    const std::string query = needs_quote ? ("\"" + dir + "\" ") : (dir + " ");
+    const std::wstring wq = utf8_to_utf16(query);
+
+    current_query_utf8_ = query;
+    dirty_on_show_ = false;
+    SetWindowTextW(edit_search_, wq.c_str());
+
+    ShowWindow(hwnd_, SW_SHOW);
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    SetForegroundWindow(hwnd_);
+    SetFocus(edit_search_);
+    const WPARAM end_pos = static_cast<WPARAM>(wq.size());
+    SendMessageW(edit_search_, EM_SETSEL, end_pos, static_cast<LPARAM>(end_pos));
+    schedule_query(true);
+}
+
 void MainWindow::toggle_visibility() {
     if (IsWindowVisible(hwnd_) && GetForegroundWindow() == hwnd_) {
         ShowWindow(hwnd_, SW_HIDE);
@@ -1328,6 +1403,11 @@ void MainWindow::on_command(int id, int code) {
         case kCmdToolsOptions:
         case kCmdTrayOptions:
             open_options_dialog();
+            break;
+        case kIdBtnDiskAnalyzer:
+        case kCmdToolsDiskAnalyzer:
+        case kCmdTrayDiskAnalyzer:
+            open_disk_analyzer();
             break;
         case kCmdToolsRebuild:
             start_indexing(true);
@@ -1550,6 +1630,12 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             self->update_status_bar();
             return 0;
 
+        case WM_DISK_ANALYZER_CLOSED:
+            if (self->disk_analyzer_ && !self->disk_analyzer_->is_open()) {
+                self->disk_analyzer_.reset();
+            }
+            return 0;
+
         case WM_TIMER:
             if (wp == kTimerSelectionSync) {
                 KillTimer(hwnd, kTimerSelectionSync);
@@ -1572,7 +1658,8 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 self->toggle_visibility();
             } else if (lp == WM_RBUTTONUP) {
                 HMENU pm = CreatePopupMenu();
-                AppendMenuW(pm, MF_STRING, kCmdTrayShow,   L"显示 HyperSearch (Alt+Space)");
+                AppendMenuW(pm, MF_STRING, kCmdTrayShow,         L"显示 HyperSearch (Alt+Space)");
+                AppendMenuW(pm, MF_STRING, kCmdTrayDiskAnalyzer, L"磁盘空间分析...");
                 AppendMenuW(pm, MF_STRING | (self->settings_.auto_start ? MF_CHECKED : MF_UNCHECKED),
                             kCmdTrayAutoStart, L"随系统自动启动");
                 AppendMenuW(pm, MF_STRING, kCmdTrayOptions, L"选项...");
@@ -1597,6 +1684,10 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_DESTROY:
             UnregisterHotKey(hwnd, kHotkeyIdToggle);
+            if (self->disk_analyzer_) {
+                self->disk_analyzer_->close_and_destroy();
+                self->disk_analyzer_.reset();
+            }
             self->save_database_now();
             self->remove_tray_icon();
             PostQuitMessage(0);
@@ -1609,29 +1700,35 @@ int MainWindow::run_message_loop() {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
-            const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            const bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const HWND root_wnd = msg.hwnd ? GetAncestor(msg.hwnd, GA_ROOT) : nullptr;
+            if (disk_analyzer_ && disk_analyzer_->is_open() && root_wnd == disk_analyzer_->hwnd()) {
+                if (disk_analyzer_->handle_accelerator(msg)) continue;
+            } else if (root_wnd == hwnd_) {
+                const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                const bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
-            if (alt && msg.wParam == 'P') { on_command(kCmdViewPreview, 0); continue; }
-            if (ctrl && (msg.wParam == 'F' || msg.wParam == 'K')) {
-                SetFocus(edit_search_); SendMessageW(edit_search_, EM_SETSEL, 0, -1); continue;
-            }
-            if (ctrl && shift && msg.wParam == 'C') { on_command(kCmdEditCopyPath, 0); continue; }
-            if (ctrl && !shift && msg.wParam == 'C' && GetFocus() == listview_) { on_command(kCmdEditCopyFiles, 0); continue; }
-            if (ctrl && msg.wParam == 'I') { on_command(kCmdSearchCase, 0); continue; }
-            if (ctrl && msg.wParam == 'B') { on_command(kCmdSearchWord, 0); continue; }
-            if (ctrl && msg.wParam == 'U') { on_command(kCmdSearchPath, 0); continue; }
-            if (ctrl && msg.wParam == 'R') { on_command(kCmdSearchRegex, 0); continue; }
-            if (ctrl && msg.wParam == 'S') { on_command(kCmdFileExportCsv, 0); continue; }
-            if (ctrl && msg.wParam == 'Q') { on_command(kCmdFileExit, 0); continue; }
-            if (ctrl && msg.wParam == VK_OEM_COMMA) { on_command(kCmdToolsOptions, 0); continue; }
-            if (msg.wParam == VK_F5)       { on_command(kCmdToolsRebuild, 0); continue; }
-            if (msg.wParam == VK_F2 && GetFocus() != edit_search_) { on_command(kCmdEditRename, 0); continue; }
-            if (alt && msg.wParam == VK_RETURN && GetFocus() == listview_) {
-                const auto paths = get_selected_full_paths();
-                if (!paths.empty()) shell::show_properties(hwnd_, paths[0]);
-                continue;
+                if (alt && msg.wParam == 'P') { on_command(kCmdViewPreview, 0); continue; }
+                if (ctrl && (msg.wParam == 'F' || msg.wParam == 'K')) {
+                    SetFocus(edit_search_); SendMessageW(edit_search_, EM_SETSEL, 0, -1); continue;
+                }
+                if (ctrl && shift && msg.wParam == 'C') { on_command(kCmdEditCopyPath, 0); continue; }
+                if (ctrl && !shift && msg.wParam == 'C' && GetFocus() == listview_) { on_command(kCmdEditCopyFiles, 0); continue; }
+                if (ctrl && msg.wParam == 'I') { on_command(kCmdSearchCase, 0); continue; }
+                if (ctrl && msg.wParam == 'B') { on_command(kCmdSearchWord, 0); continue; }
+                if (ctrl && msg.wParam == 'U') { on_command(kCmdSearchPath, 0); continue; }
+                if (ctrl && msg.wParam == 'R') { on_command(kCmdSearchRegex, 0); continue; }
+                if (ctrl && msg.wParam == 'S') { on_command(kCmdFileExportCsv, 0); continue; }
+                if (ctrl && !shift && !alt && msg.wParam == 'D') { on_command(kCmdToolsDiskAnalyzer, 0); continue; }
+                if (ctrl && msg.wParam == 'Q') { on_command(kCmdFileExit, 0); continue; }
+                if (ctrl && msg.wParam == VK_OEM_COMMA) { on_command(kCmdToolsOptions, 0); continue; }
+                if (msg.wParam == VK_F5)       { on_command(kCmdToolsRebuild, 0); continue; }
+                if (msg.wParam == VK_F2 && GetFocus() != edit_search_) { on_command(kCmdEditRename, 0); continue; }
+                if (alt && msg.wParam == VK_RETURN && GetFocus() == listview_) {
+                    const auto paths = get_selected_full_paths();
+                    if (!paths.empty()) shell::show_properties(hwnd_, paths[0]);
+                    continue;
+                }
             }
         }
         TranslateMessage(&msg);
