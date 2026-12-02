@@ -254,7 +254,35 @@ std::vector<std::string> parse_ext_tokens(std::string_view raw) {
     return out;
 }
 
+bool try_advance_throttle(std::atomic<i64>& last_ms, i64 min_interval_ms) noexcept {
+    const i64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    i64 prev = last_ms.load(std::memory_order_relaxed);
+    while (now_ms - prev >= min_interval_ms) {
+        if (last_ms.compare_exchange_weak(prev, now_ms, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+struct DiskAnalyzerWindow::ModalScope {
+    DiskAnalyzerWindow& win;
+    explicit ModalScope(DiskAnalyzerWindow& w) noexcept : win(w) { ++win.modal_depth_; }
+    ~ModalScope() {
+        if (--win.modal_depth_ == 0 && win.has_deferred_scan_done_) {
+            const u64 g = win.deferred_scan_done_gen_;
+            win.has_deferred_scan_done_ = false;
+            if (!win.closing_.load(std::memory_order_relaxed) && win.hwnd_ && IsWindow(win.hwnd_)) {
+                PostMessageW(win.hwnd_, WM_DA_SCAN_DONE, 0, static_cast<LPARAM>(g));
+            }
+        }
+    }
+    ModalScope(const ModalScope&) = delete;
+    ModalScope& operator=(const ModalScope&) = delete;
+};
 
 DiskAnalyzerWindow::DiskAnalyzerWindow(
     HINSTANCE hinst,
@@ -413,6 +441,11 @@ void DiskAnalyzerWindow::free_custom_gdi() noexcept {
 }
 
 void DiskAnalyzerWindow::create_controls() {
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
     const int dpi = theme_.dpi;
 
     // Top Row 1: Target selector + Action buttons
@@ -440,16 +473,18 @@ void DiskAnalyzerWindow::create_controls() {
         0, WC_TABCONTROLW, L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
         0, 0, 400, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdTabMode)), hinst_, nullptr);
-    TabCtrl_SetPadding(tab_mode_, scale_dpi(14, dpi), scale_dpi(5, dpi));
+    if (tab_mode_) {
+        TabCtrl_SetPadding(tab_mode_, scale_dpi(14, dpi), scale_dpi(5, dpi));
 
-    const wchar_t* tab_titles[4] = { L"目录树", L"文件视图", L"清理建议", L"重复大文件" };
-    for (int i = 0; i < 4; ++i) {
-        TCITEMW ti{};
-        ti.mask = TCIF_TEXT;
-        ti.pszText = const_cast<LPWSTR>(tab_titles[i]);
-        TabCtrl_InsertItem(tab_mode_, i, &ti);
+        const wchar_t* tab_titles[4] = { L"目录树", L"文件视图", L"清理建议", L"重复大文件" };
+        for (int i = 0; i < 4; ++i) {
+            TCITEMW ti{};
+            ti.mask = TCIF_TEXT;
+            ti.pszText = const_cast<LPWSTR>(tab_titles[i]);
+            TabCtrl_InsertItem(tab_mode_, i, &ti);
+        }
+        SetWindowSubclass(tab_mode_, tab_subclass_proc, kTabSubclassId, reinterpret_cast<DWORD_PTR>(this));
     }
-    SetWindowSubclass(tab_mode_, tab_subclass_proc, kTabSubclassId, reinterpret_cast<DWORD_PTR>(this));
 
     auto make_lv = [&](int id, bool visible, DWORD extra_style = 0) -> HWND {
         DWORD st = WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS |
@@ -776,11 +811,13 @@ void DiskAnalyzerWindow::layout() {
 
     // Left mode tab strip + tab pages
     int tab_h = scale_dpi(28, dpi);
-    MoveWindow(tab_mode_, left_x, work_top, left_w, tab_h, TRUE);
-    RECT item_rc{};
-    if (TabCtrl_GetItemRect(tab_mode_, 0, &item_rc)) {
-        tab_h = std::max(scale_dpi(26, dpi), static_cast<int>(item_rc.bottom - item_rc.top) + scale_dpi(4, dpi));
+    if (tab_mode_) {
         MoveWindow(tab_mode_, left_x, work_top, left_w, tab_h, TRUE);
+        RECT item_rc{};
+        if (TabCtrl_GetItemRect(tab_mode_, 0, &item_rc)) {
+            tab_h = std::max(scale_dpi(26, dpi), static_cast<int>(item_rc.bottom - item_rc.top) + scale_dpi(4, dpi));
+            MoveWindow(tab_mode_, left_x, work_top, left_w, tab_h, TRUE);
+        }
     }
 
     const int body_y = work_top + tab_h + scale_dpi(4, dpi);
@@ -1286,7 +1323,14 @@ void DiskAnalyzerWindow::on_target_combo_changed() {
     const int sel = static_cast<int>(SendMessageW(combo_target_, CB_GETCURSEL, 0, 0));
     if (sel == static_cast<int>(targets_.size())) {
         std::wstring folder;
-        if (shell::pick_folder_dialog(hwnd_, folder)) {
+        bool picked = false;
+        {
+            ModalScope modal(*this);
+            picked = shell::pick_folder_dialog(hwnd_, folder);
+        }
+        if (closing_.load(std::memory_order_relaxed) || !hwnd_) return;
+
+        if (picked) {
             DiskScanTarget custom = DiskScanner::make_folder_target(utf16_to_utf8(folder));
             if (!custom.root_path.empty()) {
                 int matched = -1;
@@ -1332,23 +1376,23 @@ void DiskAnalyzerWindow::start_scan() {
         cancel_scan();
         return;
     }
+    if (modal_depth_ > 0) {
+        return;
+    }
     if (selected_target_idx_ < 0 || static_cast<size_t>(selected_target_idx_) >= targets_.size()) {
         return;
     }
 
-    if (dup_running_.load()) {
-        dup_cancel_.store(true);
-        if (dup_thread_.joinable()) dup_thread_.join();
-        dup_running_.store(false);
-        SetWindowTextW(btn_dup_scan_, L"开始查重");
-        EnableWindow(btn_dup_auto_, TRUE);
-        EnableWindow(btn_dup_del_, TRUE);
+    if (dup_running_.load(std::memory_order_acquire) || dup_thread_.joinable()) {
+        cancel_and_join_dup_worker();
     }
 
     if (scan_thread_.joinable()) scan_thread_.join();
 
     const DiskScanTarget target = targets_[static_cast<size_t>(selected_target_idx_)];
     const u64 gen = scan_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    has_deferred_scan_done_ = false;
+    const HWND notify_hwnd = hwnd_;
 
     scan_cancel_.store(false);
     scanning_.store(true);
@@ -1364,19 +1408,20 @@ void DiskAnalyzerWindow::start_scan() {
     SetTimer(hwnd_, kTimerScanAnim, 50, nullptr);
     InvalidateRect(hwnd_, &cap_bar_rc_, FALSE);
 
-    scan_thread_ = std::thread([this, target, gen]() {
-        auto last_post = std::chrono::steady_clock::now();
-        auto prog_cb = [this, &last_post](const ScanProgress& sp) {
+    scan_thread_ = std::thread([this, target, gen, notify_hwnd]() {
+        const i64 init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::atomic<i64> last_post_ms{ init_ms };
+
+        auto prog_cb = [this, notify_hwnd, &last_post_ms](const ScanProgress& sp) {
             scan_progress_scanned_.store(sp.records_scanned, std::memory_order_relaxed);
             scan_progress_estimated_.store(sp.records_estimated, std::memory_order_relaxed);
             scan_progress_drive_.store(sp.drive_letter, std::memory_order_relaxed);
             if (closing_.load(std::memory_order_relaxed)) return;
 
-            const auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_post).count() >= 50) {
-                last_post = now;
-                if (hwnd_ && IsWindow(hwnd_)) {
-                    PostMessageW(hwnd_, WM_DA_SCAN_PROGRESS, 0, 0);
+            if (try_advance_throttle(last_post_ms, 50)) {
+                if (notify_hwnd && IsWindow(notify_hwnd)) {
+                    PostMessageW(notify_hwnd, WM_DA_SCAN_PROGRESS, 0, 0);
                 }
             }
         };
@@ -1387,8 +1432,8 @@ void DiskAnalyzerWindow::start_scan() {
             pending_scan_result_ = std::move(res);
             pending_scan_gen_ = gen;
         }
-        if (!closing_.load(std::memory_order_relaxed) && hwnd_ && IsWindow(hwnd_)) {
-            PostMessageW(hwnd_, WM_DA_SCAN_DONE, 0, static_cast<LPARAM>(gen));
+        if (!closing_.load(std::memory_order_relaxed) && notify_hwnd && IsWindow(notify_hwnd)) {
+            PostMessageW(notify_hwnd, WM_DA_SCAN_DONE, 0, static_cast<LPARAM>(gen));
         }
     });
 }
@@ -1400,6 +1445,15 @@ void DiskAnalyzerWindow::cancel_scan() {
 }
 
 void DiskAnalyzerWindow::on_scan_done(u64 gen) {
+    if (gen != scan_gen_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (modal_depth_ > 0) {
+        deferred_scan_done_gen_ = gen;
+        has_deferred_scan_done_ = true;
+        return;
+    }
+
     if (scan_thread_.joinable()) scan_thread_.join();
     KillTimer(hwnd_, kTimerScanAnim);
     scanning_.store(false);
@@ -1418,7 +1472,7 @@ void DiskAnalyzerWindow::on_scan_done(u64 gen) {
         }
     }
 
-    if (gen != scan_gen_.load(std::memory_order_acquire) || res_gen != gen) {
+    if (res_gen != gen) {
         InvalidateRect(hwnd_, &cap_bar_rc_, FALSE);
         return;
     }
@@ -1433,7 +1487,10 @@ void DiskAnalyzerWindow::on_scan_done(u64 gen) {
         const std::wstring err = res.error_msg.empty() ? L"扫描失败" : utf8_to_utf16(res.error_msg);
         set_status_message(L"扫描失败: " + err);
         InvalidateRect(hwnd_, &cap_bar_rc_, FALSE);
-        MessageBoxW(hwnd_, err.c_str(), L"磁盘空间分析", MB_ICONWARNING | MB_OK);
+        {
+            ModalScope modal(*this);
+            MessageBoxW(hwnd_, err.c_str(), L"磁盘空间分析", MB_ICONWARNING | MB_OK);
+        }
         return;
     }
 
@@ -1460,6 +1517,7 @@ void DiskAnalyzerWindow::on_scan_done(u64 gen) {
     ListView_SetItemCountEx(lv_ext_, 0, 0);
 
     tree_ = std::move(res.tree);
+    ++tree_gen_;
     drill_root_ = tree_->root_id();
     expanded_dirs_.insert(drill_root_);
 
@@ -1843,6 +1901,9 @@ void DiskAnalyzerWindow::start_dup_search() {
         SetWindowTextW(lbl_dup_status_, L"正在停止查重...");
         return;
     }
+    if (modal_depth_ > 0) {
+        return;
+    }
     if (!tree_) {
         SetWindowTextW(lbl_dup_status_, L"请先扫描一个磁盘或目录");
         return;
@@ -1874,6 +1935,7 @@ void DiskAnalyzerWindow::start_dup_search() {
     }
 
     const u64 gen = dup_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const HWND notify_hwnd = hwnd_;
     dup_cancel_.store(false);
     dup_running_.store(true);
     dup_prog_stage_.store(1, std::memory_order_relaxed);
@@ -1885,20 +1947,21 @@ void DiskAnalyzerWindow::start_dup_search() {
     EnableWindow(btn_dup_del_, FALSE);
     SetWindowTextW(lbl_dup_status_, L"阶段 1/3: 大小分桶中...");
 
-    dup_thread_ = std::thread([this, gen, candidates = std::move(cands)]() mutable {
+    dup_thread_ = std::thread([this, gen, notify_hwnd, candidates = std::move(cands)]() mutable {
         DuplicateSearchOptions opts{};
-        auto last_post = std::chrono::steady_clock::now();
-        auto prog_cb = [this, &last_post](const DuplicateProgress& dp) {
+        const i64 init_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::atomic<i64> last_post_ms{ init_ms };
+
+        auto prog_cb = [this, notify_hwnd, &last_post_ms](const DuplicateProgress& dp) {
             dup_prog_stage_.store(dp.stage, std::memory_order_relaxed);
             dup_prog_done_.store(dp.processed, std::memory_order_relaxed);
             dup_prog_total_.store(dp.total, std::memory_order_relaxed);
             if (closing_.load(std::memory_order_relaxed)) return;
 
-            const auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_post).count() >= 60) {
-                last_post = now;
-                if (hwnd_ && IsWindow(hwnd_)) {
-                    PostMessageW(hwnd_, WM_DA_DUP_PROGRESS, 0, 0);
+            if (try_advance_throttle(last_post_ms, 60)) {
+                if (notify_hwnd && IsWindow(notify_hwnd)) {
+                    PostMessageW(notify_hwnd, WM_DA_DUP_PROGRESS, 0, 0);
                 }
             }
         };
@@ -1911,13 +1974,30 @@ void DiskAnalyzerWindow::start_dup_search() {
             pending_dup_groups_ = std::move(groups);
             pending_dup_gen_ = gen;
         }
-        if (!closing_.load(std::memory_order_relaxed) && hwnd_ && IsWindow(hwnd_)) {
-            PostMessageW(hwnd_, WM_DA_DUP_DONE, 0, static_cast<LPARAM>(gen));
+        if (!closing_.load(std::memory_order_relaxed) && notify_hwnd && IsWindow(notify_hwnd)) {
+            PostMessageW(notify_hwnd, WM_DA_DUP_DONE, 0, static_cast<LPARAM>(gen));
         }
     });
 }
 
+void DiskAnalyzerWindow::cancel_and_join_dup_worker() {
+    dup_gen_.fetch_add(1, std::memory_order_acq_rel);
+    dup_cancel_.store(true, std::memory_order_release);
+    if (dup_thread_.joinable()) {
+        dup_thread_.join();
+    }
+    dup_running_.store(false, std::memory_order_release);
+    dup_cancel_.store(false, std::memory_order_release);
+    if (btn_dup_scan_) SetWindowTextW(btn_dup_scan_, L"开始查重");
+    if (btn_dup_auto_) EnableWindow(btn_dup_auto_, TRUE);
+    if (btn_dup_del_)  EnableWindow(btn_dup_del_, TRUE);
+}
+
 void DiskAnalyzerWindow::on_dup_done(u64 gen) {
+    if (gen != dup_gen_.load(std::memory_order_acquire)) {
+        return;
+    }
+
     if (dup_thread_.joinable()) dup_thread_.join();
     dup_running_.store(false);
 
@@ -1935,7 +2015,7 @@ void DiskAnalyzerWindow::on_dup_done(u64 gen) {
         }
     }
 
-    if (gen != dup_gen_.load(std::memory_order_acquire) || res_gen != gen) {
+    if (res_gen != gen) {
         return;
     }
 
@@ -3052,6 +3132,7 @@ void DiskAnalyzerWindow::on_command(int id, int code) {
                 }
             }
             if (ids.empty()) {
+                ModalScope modal(*this);
                 MessageBoxW(hwnd_, L"请先勾选需要清理的目录或文件。", L"清理建议", MB_ICONINFORMATION | MB_OK);
                 break;
             }
@@ -3076,6 +3157,7 @@ void DiskAnalyzerWindow::on_command(int id, int code) {
                 }
             }
             if (ids.empty()) {
+                ModalScope modal(*this);
                 MessageBoxW(hwnd_, L"请先勾选要删除的重复副本（或点击“应用自动勾选”）。",
                             L"重复大文件", MB_ICONINFORMATION | MB_OK);
                 break;
@@ -3128,7 +3210,7 @@ LRESULT DiskAnalyzerWindow::on_notify(NMHDR* nm) {
     if (!nm) return 0;
 
     if (nm->idFrom == kIdTabMode && nm->code == TCN_SELCHANGE) {
-        switch_tab(TabCtrl_GetCurSel(tab_mode_));
+        if (tab_mode_) switch_tab(TabCtrl_GetCurSel(tab_mode_));
         return 0;
     }
 
@@ -3431,6 +3513,9 @@ void DiskAnalyzerWindow::copy_nodes_paths(const std::vector<u32>& ids) {
 void DiskAnalyzerWindow::show_nodes_context_menu(const std::vector<u32>& ids, POINT screen_pt) {
     if (!tree_ || ids.empty()) return;
 
+    ModalScope modal(*this);
+    const u64 orig_tree_gen = tree_gen_;
+
     std::vector<u32> valid_ids;
     std::vector<std::wstring> real_wpaths;
     std::vector<u32> real_ids;
@@ -3470,6 +3555,10 @@ void DiskAnalyzerWindow::show_nodes_context_menu(const std::vector<u32>& ids, PO
     const UINT cmd = TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
                                     screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
     DestroyMenu(pm);
+
+    if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+        return;
+    }
 
     switch (cmd) {
         case kCtxOpen:
@@ -3511,6 +3600,9 @@ void DiskAnalyzerWindow::show_nodes_context_menu(const std::vector<u32>& ids, PO
         case kCtxExplorerMenu:
             if (!real_wpaths.empty()) {
                 shell::show_context_menu(hwnd_, screen_pt, real_wpaths);
+                if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+                    return;
+                }
                 u64 freed = 0;
                 u32 removed = 0;
                 for (size_t i = 0; i < real_ids.size(); ++i) {
@@ -3533,6 +3625,9 @@ void DiskAnalyzerWindow::show_nodes_context_menu(const std::vector<u32>& ids, PO
 
 void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
     if (!tree_ || ids.empty()) return;
+
+    ModalScope modal(*this);
+    const u64 orig_tree_gen = tree_gen_;
 
     // 1. Filter to alive nodes and remove duplicate IDs
     std::unordered_set<u32> id_set;
@@ -3610,6 +3705,9 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
             msg += L"... 等共 " + std::to_wstring(blocked_paths.size()) + L" 项\n";
         }
         MessageBoxW(hwnd_, msg.c_str(), L"受保护的系统项无法删除", MB_ICONERROR | MB_OK);
+        if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+            return;
+        }
         if (candidates.empty()) return;
     }
 
@@ -3630,6 +3728,9 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
                         MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
             return;
         }
+        if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+            return;
+        }
     }
 
     if (permanent) {
@@ -3648,12 +3749,18 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
                         MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
             return;
         }
+        if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+            return;
+        }
     } else if (has_caution && critical_paths.empty()) {
         const std::wstring msg = L"所选项目包含需要谨慎核实的目录/文件（如 .git、应用配置或用户根目录）。\n\n"
                                  L"共 " + std::to_wstring(candidates.size()) + L" 项 (" +
                                  format_size_wstr(total_alloc) + L")，确定移动到回收站吗？";
         if (MessageBoxW(hwnd_, msg.c_str(), L"请确认删除到回收站",
                         MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
             return;
         }
     }
@@ -3668,6 +3775,10 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
     const bool op_ok = permanent
         ? shell::permanent_delete_files(hwnd_, wpaths)
         : shell::recycle_files(hwnd_, wpaths);
+
+    if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+        return;
+    }
 
     // 5. Verify each path on disk before deducting from DiskTree
     u64 total_freed = 0;
@@ -3702,6 +3813,9 @@ void DiskAnalyzerWindow::delete_nodes(std::vector<u32> ids, bool permanent) {
 void DiskAnalyzerWindow::export_csv() {
     if (!tree_) return;
 
+    ModalScope modal(*this);
+    const u64 orig_tree_gen = tree_gen_;
+
     wchar_t file_buf[MAX_PATH] = L"disk_analysis.csv";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -3712,6 +3826,10 @@ void DiskAnalyzerWindow::export_csv() {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     ofn.lpstrDefExt = L"csv";
     if (!GetSaveFileNameW(&ofn)) return;
+
+    if (closing_.load(std::memory_order_relaxed) || !hwnd_ || !tree_ || tree_gen_ != orig_tree_gen) {
+        return;
+    }
 
     bool ok = false;
     switch (active_tab_) {
@@ -3751,7 +3869,7 @@ void DiskAnalyzerWindow::export_csv() {
 }
 
 bool DiskAnalyzerWindow::handle_accelerator(const MSG& msg) {
-    if (!hwnd_ || !IsWindow(hwnd_)) return false;
+    if (!hwnd_ || !IsWindow(hwnd_) || modal_depth_ > 0) return false;
     if (msg.hwnd != hwnd_ && !IsChild(hwnd_, msg.hwnd)) return false;
     if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) return false;
 
@@ -4073,7 +4191,9 @@ LRESULT CALLBACK DiskAnalyzerWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LP
             return 0;
 
         case WM_DA_SCAN_PROGRESS:
-            InvalidateRect(hwnd, &self->cap_bar_rc_, FALSE);
+            if (self->scanning_.load(std::memory_order_acquire)) {
+                InvalidateRect(hwnd, &self->cap_bar_rc_, FALSE);
+            }
             return 0;
 
         case WM_DA_SCAN_DONE:
@@ -4081,7 +4201,9 @@ LRESULT CALLBACK DiskAnalyzerWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LP
             return 0;
 
         case WM_DA_DUP_PROGRESS:
-            self->update_dup_status();
+            if (self->dup_running_.load(std::memory_order_acquire)) {
+                self->update_dup_status();
+            }
             return 0;
 
         case WM_DA_DUP_DONE:
@@ -4094,8 +4216,11 @@ LRESULT CALLBACK DiskAnalyzerWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LP
 
         case WM_DESTROY: {
             self->closing_.store(true);
+            self->scan_gen_.fetch_add(1, std::memory_order_acq_rel);
+            self->dup_gen_.fetch_add(1, std::memory_order_acq_rel);
             self->scan_cancel_.store(true);
             self->dup_cancel_.store(true);
+            self->has_deferred_scan_done_ = false;
             KillTimer(hwnd, kTimerFileFilter);
             KillTimer(hwnd, kTimerScanAnim);
             if (self->scan_thread_.joinable()) self->scan_thread_.join();

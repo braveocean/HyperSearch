@@ -67,6 +67,8 @@ private:
         bool checked   = false;
     };
 
+    struct ModalScope;
+
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK tab_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                               UINT_PTR uid, DWORD_PTR ref_data);
@@ -105,6 +107,7 @@ private:
     void update_cleanup_summary();
     void rebuild_dup_rows(const std::unordered_set<u32>* checked_ids = nullptr);
     void start_dup_search();
+    void cancel_and_join_dup_worker();
     void on_dup_done(u64 gen);
     void apply_dup_keep_strategy();
     void update_dup_status();
@@ -235,6 +238,10 @@ private:
     size_t                      base_volume_count_ = 0;
     int                         selected_target_idx_ = 0;
     std::unique_ptr<DiskTree>   tree_;
+    u64                         tree_gen_ = 0;
+    int                         modal_depth_ = 0;
+    bool                        has_deferred_scan_done_ = false;
+    u64                         deferred_scan_done_gen_ = 0;
     u32                         drill_root_ = kInvalidId;
     u16                         active_ext_filter_ = TreemapControl::kNoExtHighlight;
     bool                        suppress_tree_sync_ = false;
