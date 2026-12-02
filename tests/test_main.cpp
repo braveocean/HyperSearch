@@ -1,3 +1,4 @@
+#include "analyzer/disk_scanner.h"
 #include "analyzer/disk_tree.h"
 #include "core/block_arena.h"
 #include "core/compact_columns.h"
@@ -16,6 +17,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1303,6 +1305,164 @@ void test_disk_tree_aggregation_and_deduction() {
     }
 }
 
+void test_disk_scanner_folder_and_placeholder() {
+    std::printf("Running test_disk_scanner_folder_and_placeholder...\n");
+
+    wchar_t tmp_base[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp_base);
+    const std::wstring root_w = std::wstring(tmp_base) + L"hs_disk_scanner_test_" +
+                                std::to_wstring(GetCurrentProcessId());
+    const std::wstring sub_a_w = root_w + L"\\sub_a";
+    const std::wstring sub_b_w = root_w + L"\\sub_b";
+    const std::wstring big_w = sub_a_w + L"\\big.bin";
+    const std::wstring tiny_w = sub_a_w + L"\\tiny.txt";
+    const std::wstring empty_w = sub_b_w + L"\\empty.dat";
+
+    auto cleanup_tmp = [&]() {
+        DeleteFileW(big_w.c_str());
+        DeleteFileW(tiny_w.c_str());
+        DeleteFileW(empty_w.c_str());
+        RemoveDirectoryW(sub_a_w.c_str());
+        RemoveDirectoryW(sub_b_w.c_str());
+        RemoveDirectoryW(root_w.c_str());
+    };
+    cleanup_tmp();
+
+    HS_EXPECT(CreateDirectoryW(root_w.c_str(), nullptr) != 0, "Created temp root dir");
+    HS_EXPECT(CreateDirectoryW(sub_a_w.c_str(), nullptr) != 0, "Created sub_a dir");
+    HS_EXPECT(CreateDirectoryW(sub_b_w.c_str(), nullptr) != 0, "Created sub_b dir");
+
+    auto write_bytes = [](const std::wstring& path, hs::u32 size_bytes) -> bool {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = true;
+        if (size_bytes > 0) {
+            std::vector<char> buf(size_bytes, 'A');
+            DWORD written = 0;
+            ok = (WriteFile(h, buf.data(), size_bytes, &written, nullptr) != 0) && (written == size_bytes);
+        }
+        CloseHandle(h);
+        return ok;
+    };
+
+    HS_EXPECT(write_bytes(big_w, 16384u), "Wrote sub_a\\big.bin (16384 bytes)");
+    HS_EXPECT(write_bytes(tiny_w, 123u), "Wrote sub_a\\tiny.txt (123 bytes)");
+    HS_EXPECT(write_bytes(empty_w, 0u), "Wrote sub_b\\empty.dat (0 bytes)");
+
+    const std::string root_utf8 = hs::utf16_to_utf8(root_w);
+    const hs::DiskScanTarget target = hs::DiskScanner::make_folder_target(root_utf8);
+    HS_EXPECT(!target.is_whole_volume && target.drive_letter == 0 && target.fs_name == "FOLDER",
+              "make_folder_target classifies subfolder properly");
+
+    const hs::DiskScanResult res = hs::DiskScanner::scan(target);
+    HS_EXPECT(res.success && !res.cancelled && res.tree != nullptr,
+              "DiskScanner::scan succeeds on folder target");
+    if (res.tree) {
+        const auto& root = res.tree->node(res.tree->root_id());
+        HS_EXPECT(root.file_count == 3u && root.folder_count == 2u,
+                  "Scanned folder root has 3 files and 2 folders");
+        HS_EXPECT(root.logical_size == 16507ULL && root.allocated_size >= 16384ULL,
+                  "Scanned folder root has logical_size == 16507 and allocated_size >= 16384");
+    }
+
+    const hs::DiskScanTarget c_target = hs::DiskScanner::make_folder_target("C:\\");
+    HS_EXPECT(c_target.is_whole_volume && c_target.drive_letter == L'C',
+              "make_folder_target(\"C:\\\\\") detects whole volume C:");
+
+    // Cancellation test
+    const std::atomic<bool> cancel_true{ true };
+    const hs::DiskScanResult cancelled_res = hs::DiskScanner::scan(target, nullptr, &cancel_true);
+    HS_EXPECT(!cancelled_res.success && cancelled_res.cancelled,
+              "DiskScanner::scan respects cancel_flag");
+
+    cleanup_tmp();
+
+    // Reconcile unattributed space tests
+    constexpr hs::u64 kMB = 1024ULL * 1024ULL;
+    auto make_synthetic_tree = [&](hs::u64 root_alloc, hs::u64 used_bytes, bool whole_vol) {
+        hs::RawScanResult raw;
+        raw.volume.root_path = whole_vol ? "D:" : "D:\\Folder";
+        raw.volume.drive_letter = whole_vol ? L'D' : 0;
+        raw.volume.fs_name = whole_vol ? "NTFS" : "FOLDER";
+        raw.volume.is_ntfs = whole_vol;
+        raw.root_frn = 1;
+        raw.success = true;
+
+        hs::RawRecord f{};
+        f.frn = 2;
+        f.parent_frn = 1;
+        const std::string fname = "payload.bin";
+        f.name_off = raw.names.append(fname);
+        f.name_len = static_cast<hs::u16>(fname.size());
+        f.file_size = root_alloc;
+        f.allocated_size = root_alloc;
+        f.is_dir = 0;
+        raw.records.push_back(f);
+
+        hs::VolumeSpaceInfo sp{};
+        sp.total_bytes = 100ULL * kMB;
+        sp.used_bytes = used_bytes;
+        sp.free_bytes = (sp.total_bytes > used_bytes) ? (sp.total_bytes - used_bytes) : 0ULL;
+        sp.cluster_size = 4096ULL;
+        sp.is_whole_volume = whole_vol;
+        return hs::DiskTree::build(std::move(raw), sp);
+    };
+
+    {
+        auto tree = make_synthetic_tree(10ULL * kMB, 60ULL * kMB, true);
+        HS_EXPECT(tree != nullptr, "Synthetic whole-volume tree built (diff 50 MB)");
+        if (tree) {
+            hs::DiskScanner::reconcile_unattributed_space(*tree);
+            const auto children = tree->children_of(tree->root_id());
+            hs::u32 v_id = hs::kInvalidId;
+            for (hs::u32 cid : children) {
+                if (tree->name(cid) == "[系统保留 / 卷影副本]") {
+                    v_id = cid;
+                    break;
+                }
+            }
+            HS_EXPECT(v_id != hs::kInvalidId,
+                      "reconcile_unattributed_space adds [系统保留 / 卷影副本] when diff > 16 MB");
+            if (v_id != hs::kInvalidId) {
+                const auto& vn = tree->node(v_id);
+                HS_EXPECT(vn.allocated_size == 50ULL * kMB && vn.is_virtual() && vn.is_system_meta(),
+                          "Virtual placeholder has 50 MB allocated and virtual+system_meta flags");
+            }
+            HS_EXPECT(tree->node(tree->root_id()).allocated_size == 60ULL * kMB,
+                      "Root allocated_size becomes 60 MB after reconciliation");
+        }
+    }
+
+    {
+        auto tree = make_synthetic_tree(10ULL * kMB, 15ULL * kMB, true);
+        HS_EXPECT(tree != nullptr, "Synthetic whole-volume tree built (diff 5 MB <= 16 MB)");
+        if (tree) {
+            hs::DiskScanner::reconcile_unattributed_space(*tree);
+            bool found_virtual = false;
+            for (hs::u32 cid : tree->children_of(tree->root_id())) {
+                if (tree->node(cid).is_virtual()) found_virtual = true;
+            }
+            HS_EXPECT(!found_virtual && tree->node(tree->root_id()).allocated_size == 10ULL * kMB,
+                      "No virtual placeholder added when diff <= 16 MB threshold");
+        }
+    }
+
+    {
+        auto tree = make_synthetic_tree(10ULL * kMB, 90ULL * kMB, false);
+        HS_EXPECT(tree != nullptr, "Synthetic non-whole-volume tree built");
+        if (tree) {
+            hs::DiskScanner::reconcile_unattributed_space(*tree);
+            bool found_virtual = false;
+            for (hs::u32 cid : tree->children_of(tree->root_id())) {
+                if (tree->node(cid).is_virtual()) found_virtual = true;
+            }
+            HS_EXPECT(!found_virtual && tree->node(tree->root_id()).allocated_size == 10ULL * kMB,
+                      "No virtual placeholder added when is_whole_volume is false");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1316,6 +1476,7 @@ int main() {
     test_database_query_and_persistence();
     test_updater_json_and_semver();
     test_disk_tree_aggregation_and_deduction();
+    test_disk_scanner_folder_and_placeholder();
 
     std::printf("\n========================================\n");
     std::printf("Unit Tests Completed: %d passed, %d failed\n", g_passed, g_failed);
