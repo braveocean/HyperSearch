@@ -1,6 +1,6 @@
 # HyperSearch
 
-> 极致性能的 Windows 全盘文件实时搜索引擎（对标 [voidtools Everything](https://www.voidtools.com/zh-cn/)），基于 **Modern C++23 + 纯 Win32 API + AVX2 SIMD** 零重型依赖打造，内置 **GitHub Releases 自动更新** 与 **中文全拼 / 首字母简拼 / 输入法级模糊拼音搜索**。
+> 极致性能的 Windows 全盘文件实时搜索引擎与磁盘空间分析工具（对标 [voidtools Everything](https://www.voidtools.com/zh-cn/) + [WizTree](https://diskanalyzer.com/)），基于 **Modern C++23 + 纯 Win32 API + AVX2 SIMD** 零重型依赖打造，内置 **GitHub Releases 自动更新** 与 **中文全拼 / 首字母简拼 / 输入法级模糊拼音搜索**。
 
 ## 核心特性
 
@@ -23,6 +23,10 @@
   - **完整 20,902 汉字全拼 + 首字母简拼 + 常用多音字 + 输入法级模糊拼音与高亮**：
     - 同时支持全拼（`wenjianguanli`）、首字母简拼（`wjgl`）、混合与逐字前缀（`wenj`、`wjguanli`、`cwbb_2026`）、常用多音字（`chongmingming` / `zhongyao`、`yinhang` / `yunxing`、`miyue` / `miyao` 等）与 `ü` 等价（`luse` / `lvse`）
     - `工具 -> 选项` 内置 12 项输入法级模糊拼音开关（默认开启 `z=zh`、`c=ch`、`s=sh`、`an=ang`、`en=eng`、`in=ing`、`ian=iang`、`uan=uang`；可选 `g=k`、`h=f`、`n=l`、`r=l`），修改后立即生效且无需重建索引
+- **类 WizTree 极速磁盘空间分析与清理助手（`Ctrl+D` / 工具栏「空间」）**
+  - **独立按需工具窗口（关闭即释放内存，对常驻搜索 0 内存负担）**：支持任意本地盘符（含 U 盘/移动硬盘）与任意指定文件夹，管理员模式下直读 Raw NTFS `$MFT`（精准提取逻辑大小与磁盘实际占用、压缩/稀疏/ADS/硬链接去重、`$BadClus` 稀疏坏簇精准解码与 `[系统保留 / 卷影副本]` 差额校准），非管理员自动回退多核 `FindFirstFileExW` + `GetCompressedFileSizeW`。
+  - **五大分析视图**：虚拟自绘目录占比树形表（占比条、实际占用、逻辑大小、文件/目录数）、底部 24 色全彩 **Squarified Cushion Treemap**（悬停提示、目录树选中高亮边框双向联动、双击钻取、面包屑导航）、右侧扩展名统计面板（单击高亮树图、双击跳转筛选）、Top 大文件视图与实时筛选、UTF-8 BOM CSV 导出。
+  - **安全清理辅助**：支持 `Del` 移入回收站、`Shift+Del` 永久删除、`X:\$Recycle.Bin` 专用清空与原生 Explorer 右键菜单，删除后 $O(\text{depth})$ 原地扣减所有视图无需重扫；内置系统高危路径防误删护栏、4 大类 20+ 常见缓存/开发构建产物快捷定位，以及三级漏斗多线程 `BCrypt` SHA-256 大体积重复文件检测。
 - **纯 Win32 高刷原生桌面端**
   - `LVS_OWNERDATA` 虚拟列表 + `NM_CUSTOMDRAW` 关键词/拼音高亮 + 异步系统图标 LRU 缓存
   - 自动跟随 Windows 11 深色/浅色主题、Per-Monitor V2 HiDPI、全局热键 `Alt+Space`、系统托盘
